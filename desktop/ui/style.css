@@ -240,28 +240,6 @@ body {
   gap: 6px;
 }
 
-.app-input {
-  width: 118px;
-  flex-shrink: 0;
-  height: 28px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: var(--bg-subtle);
-  color: var(--text);
-  font-size: 12px;
-  padding: 0 8px;
-  outline: none;
-  user-select: text;
-}
-
-.app-input:focus {
-  border-color: var(--border-focus);
-}
-
-.app-input::placeholder {
-  color: rgba(203, 213, 225, 0.45);
-}
-
 .mode-toggle {
   display: inline-flex;
   flex-shrink: 0;

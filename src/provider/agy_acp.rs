@@ -555,6 +555,7 @@ struct AcpState {
 /// 可跨多次 `harkdive run` 共享的常驻 `agy acp` 热连接池。
 pub struct AgyAcpPool {
     cli_path: PathBuf,
+    default_model: Option<String>,
     state: Mutex<AcpState>,
     available_models: std::sync::RwLock<Vec<AgyRawModel>>,
     ready: AtomicBool,
@@ -562,11 +563,19 @@ pub struct AgyAcpPool {
 
 impl AgyAcpPool {
     pub fn new(cli_path: Option<PathBuf>) -> Self {
+        Self::with_default_model(cli_path, None)
+    }
+
+    pub fn with_default_model(cli_path: Option<PathBuf>, default_model: Option<String>) -> Self {
         let path = cli_path
             .or_else(|| find_cli_in_path("agy"))
             .unwrap_or_else(|| PathBuf::from("agy"));
+        let clean_model = default_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             cli_path: path,
+            default_model: clean_model,
             state: Mutex::new(AcpState {
                 proc: None,
                 ready_session_id: None,
@@ -871,12 +880,15 @@ impl AgyAcpPool {
         }
     }
 
-    /// 预热常驻 `agy acp` 进程并提前创建一个干净的 `ready_session_id`。
+    /// 预热常驻 `agy acp` 进程并提前创建一个干净的 `ready_session_id`（若配置了默认模型则同步预绑定）。
     pub async fn warmup(&self) -> Result<(), HarkError> {
         let mut st = self.state.lock().await;
         self.ensure_process_locked(&mut st).await?;
         if st.ready_session_id.is_none() {
             let sid = self.create_session_locked(&mut st).await?;
+            if let Some(ref dm) = self.default_model {
+                let _ = self.set_model_locked(&mut st, &sid, dm).await;
+            }
             st.ready_session_id = Some(sid);
         }
         self.ready.store(true, Ordering::SeqCst);

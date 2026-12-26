@@ -2396,7 +2396,21 @@ async fn main() {
             });
         }
 
-        let agy_pool = agy_cli_path.map(|p| Arc::new(AgyAcpPool::new(Some(p))));
+        let agy_default_model = loaded_cfg.as_ref().and_then(|cfg| {
+            cfg.providers
+                .get(&cfg.default_provider)
+                .filter(|p| p.kind == ProviderKind::AgyCli)
+                .and_then(|p| p.model.clone())
+                .or_else(|| {
+                    cfg.providers
+                        .values()
+                        .find(|p| p.kind == ProviderKind::AgyCli)
+                        .and_then(|p| p.model.clone())
+                })
+        });
+
+        let agy_pool = agy_cli_path
+            .map(|p| Arc::new(AgyAcpPool::with_default_model(Some(p), agy_default_model)));
         if !no_prewarm {
             if let Some(ref ap) = agy_pool {
                 ap.prewarm_async();

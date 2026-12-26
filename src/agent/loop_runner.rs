@@ -36,6 +36,17 @@ pub trait Observer: Send + Sync {
         max_depth: usize,
         need_image: bool,
     ) -> Result<Observation, HarkError>;
+    /// 单轮闭环观测：生产环境在 `allow_ax_only` 时可先探测纯内存富 AX 树以省去截屏编码，Mock 测试默认单次调用 `observe`。
+    fn observe_step(
+        &self,
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        allow_ax_only: bool,
+    ) -> Result<Observation, HarkError> {
+        let _ = allow_ax_only;
+        self.observe(app_filter, fullscreen, max_depth, true)
+    }
     fn assert_window(&self, app_filter: Option<&str>, contains: &str) -> Result<(), HarkError>;
     /// 轻量帧差缩略图采集（默认回退到 `observe`，生产实现可跳过 AX/JPEG/SoM）。
     fn capture_thumb(&self, app_filter: Option<&str>, fullscreen: bool) -> Option<Vec<u8>> {
@@ -219,7 +230,108 @@ pub fn actions_signature(actions: &[Action]) -> String {
     serde_json::to_string(actions).unwrap_or_default()
 }
 
-/// 纯函数：判断是否触发死循环自动熔断。
+/// 纯函数：判断当前轮次是否允许尝试“纯 AX 树免截图”极速通道。
+/// 仅在极速模式（`!human_mode`）、无解析失败、无停滞，且任务不涉及颜色/截图/UI 外观检查时启用。
+pub fn can_try_ax_only_fast_path(
+    task: &str,
+    human_mode: bool,
+    fullscreen: bool,
+    last_parse_failed: bool,
+    consecutive_stagnant_steps: usize,
+) -> bool {
+    if human_mode || fullscreen || last_parse_failed || consecutive_stagnant_steps > 0 {
+        return false;
+    }
+    let lower = task.to_lowercase();
+    const VISUAL_KEYWORDS: &[&str] = &[
+        "图片",
+        "截图",
+        "看图",
+        "颜色",
+        "红",
+        "绿",
+        "蓝",
+        "黄",
+        "橙",
+        "紫",
+        "规范",
+        "样式",
+        "布局",
+        "外观",
+        "圆角",
+        "图标",
+        "image",
+        "screenshot",
+        "photo",
+        "picture",
+        "color",
+        "visual",
+        "layout",
+        "style",
+    ];
+    !VISUAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// 纯函数：判断单窗口观测到的 AX 控件树是否已具备足够高密度的原生语义标签，可免传截图。
+/// 排除浏览器与聊天自绘宿主，要求有效业务控件 >= 10 且带可读文本（title/value/description）占比 >= 85%。
+pub fn is_ax_tree_self_sufficient(obs: &Observation) -> bool {
+    if obs.is_fullscreen {
+        return false;
+    }
+    let Some(ref app) = obs.app_name else {
+        return false;
+    };
+    let app_lower = app.trim().to_lowercase();
+    if app_lower.is_empty() {
+        return false;
+    }
+    const EXCLUDED_APPS: &[&str] = &[
+        "chrome",
+        "safari",
+        "edge",
+        "msedge",
+        "firefox",
+        "arc",
+        "brave",
+        "opera",
+        "wechat",
+        "微信",
+        "dingtalk",
+        "钉钉",
+        "feishu",
+        "飞书",
+        "lark",
+        "wecom",
+        "wxwork",
+        "企业微信",
+        "iterm",
+        "terminal",
+        "终端",
+    ];
+    if EXCLUDED_APPS.iter().any(|ex| app_lower.contains(ex)) {
+        return false;
+    }
+
+    let mut meaningful_total = 0usize;
+    let mut labeled_count = 0usize;
+    for el in &obs.elements {
+        // 排除 macOS 窗口左上角红/黄/绿 <=16x16 无标签窗口按钮
+        if el.role == "AXButton" && el.bounds.width <= 16.0 && el.bounds.height <= 16.0 {
+            continue;
+        }
+        meaningful_total += 1;
+        if !el.title.trim().is_empty()
+            || !el.value.trim().is_empty()
+            || !el.description.trim().is_empty()
+        {
+            labeled_count += 1;
+        }
+    }
+
+    meaningful_total >= 10 && labeled_count * 100 >= meaningful_total * 85
+}
+
+/// 纯函数：判断判断是否触发死循环自动熔断。
 /// - 连续 3 轮以上画面无变化且连续重复发出相同动作序列（streak >= 2）
 /// - 或连续 4 轮以上画面完全无任何变化
 pub fn should_trip_loop_breaker(consecutive_stagnant: usize, repeated_action_streak: usize) -> bool {
@@ -429,6 +541,23 @@ impl Observer for MacOsObserver {
         Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, need_image)
     }
 
+    fn observe_step(
+        &self,
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        allow_ax_only: bool,
+    ) -> Result<Observation, HarkError> {
+        if allow_ax_only {
+            let fast_obs =
+                Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, false)?;
+            if is_ax_tree_self_sufficient(&fast_obs) {
+                return Ok(fast_obs);
+            }
+        }
+        Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, true)
+    }
+
     fn assert_window(&self, app_filter: Option<&str>, contains: &str) -> Result<(), HarkError> {
         ax::assert_window_title(app_filter, contains).map(|_| ())
     }
@@ -601,6 +730,23 @@ impl Observer for WindowsObserver {
         Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, need_image)
     }
 
+    fn observe_step(
+        &self,
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        allow_ax_only: bool,
+    ) -> Result<Observation, HarkError> {
+        if allow_ax_only {
+            let fast_obs =
+                Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, false)?;
+            if is_ax_tree_self_sufficient(&fast_obs) {
+                return Ok(fast_obs);
+            }
+        }
+        Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, true)
+    }
+
     fn assert_window(&self, app_filter: Option<&str>, contains: &str) -> Result<(), HarkError> {
         ax::assert_window_title(app_filter, contains).map(|_| ())
     }
@@ -760,6 +906,7 @@ pub async fn run_loop(
     let mut last_action_sig: Option<String> = None;
     let mut repeated_action_streak = 0usize;
     let mut prev_thumb: Option<Vec<u8>> = None;
+    let mut prev_elements_text: Option<String> = None;
 
     for step in 1..=cfg.max_steps.max(1) {
         if is_cancelled(cfg.cancel_flag.as_ref()) {
@@ -778,11 +925,18 @@ pub async fn run_loop(
 
         let step_start = Instant::now();
 
-        let obs = match observer.observe(
+        let try_ax_only = can_try_ax_only_fast_path(
+            &cfg.task,
+            cfg.human_mode,
+            cfg.fullscreen,
+            last_parse_failed,
+            consecutive_stagnant_steps,
+        );
+        let obs = match observer.observe_step(
             cfg.app_filter.as_deref(),
             cfg.fullscreen,
             cfg.max_depth,
-            true,
+            try_ax_only,
         ) {
             Ok(o) => o,
             Err(err) => {
@@ -802,7 +956,11 @@ pub async fn run_loop(
             }
         };
 
-        // 计算与上一轮观察之间的画面 MAD，更新连续停滞计数（供 fast->smart 升级）
+        let elements_text = ax::format_elements_for_prompt(&obs.elements, 260);
+        let used_ax_only =
+            try_ax_only && obs.diff_thumb.is_none() && obs.som_jpeg.is_none() && !obs.elements.is_empty();
+
+        // 计算与上一轮观察之间的画面 MAD（免图通道下按 AX 树文本变化判定），更新连续停滞计数
         let mad_since_prev = match (&prev_thumb, &obs.diff_thumb) {
             (Some(prev), Some(curr)) => {
                 let m = screen::compute_mad_bytes(prev, curr);
@@ -813,11 +971,24 @@ pub async fn run_loop(
                 }
                 Some(m)
             }
+            _ if used_ax_only => {
+                if let Some(ref prev_ax) = prev_elements_text {
+                    if prev_ax == &elements_text {
+                        consecutive_stagnant_steps += 1;
+                    } else {
+                        consecutive_stagnant_steps = 0;
+                    }
+                }
+                None
+            }
             _ => None,
         };
         prev_thumb = obs.diff_thumb.clone();
-
-        let elements_text = ax::format_elements_for_prompt(&obs.elements, 260);
+        prev_elements_text = if used_ax_only {
+            Some(elements_text.clone())
+        } else {
+            None
+        };
         let visible_windows = if cfg.app_filter.is_none() {
             observer.visible_windows_summary()
         } else {

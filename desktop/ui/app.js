@@ -14,8 +14,6 @@
   const daemonBadge = document.getElementById("daemon-badge");
   const taskInput = document.getElementById("task-input");
   const attachmentsBar = document.getElementById("attachments-bar");
-  const appInput = document.getElementById("app-input");
-  const runningAppsList = document.getElementById("running-apps-list");
   const modeFastBtn = document.getElementById("mode-fast");
   const modeHumanBtn = document.getElementById("mode-human");
   const providerSelect = document.getElementById("provider-select");
@@ -546,22 +544,6 @@
     }
   }
 
-  async function loadRunningApps() {
-    try {
-      const report = await invoke("list_running_apps");
-      const apps = Array.isArray(report && report.apps) ? report.apps : [];
-      runningAppsList.replaceChildren();
-      for (const name of apps) {
-        if (!name) continue;
-        const opt = document.createElement("option");
-        opt.value = name;
-        runningAppsList.appendChild(opt);
-      }
-    } catch {
-      // 忽略异常
-    }
-  }
-
   async function loadAutostart() {
     try {
       const enabled = await invoke("get_autostart");
@@ -713,7 +695,7 @@
     const task = taskInput.value.trim();
     if ((!task && attachedItems.length === 0) || localRunActive) return;
 
-    const app = appInput.value.trim() || null;
+    const app = null;
     const selId = providerSelect.value || "";
     const selectedItem = selId ? modelCatalogMap.get(selId) : null;
 
@@ -1044,10 +1026,6 @@
     });
   }
 
-  appInput.addEventListener("focus", () => {
-    loadRunningApps();
-  });
-
   if (historyBtn && historyPanel) {
     historyBtn.addEventListener("click", () => {
       const opening = historyPanel.classList.contains("hidden");
@@ -1182,7 +1160,6 @@
     if (!isCompact) {
       setTimeout(() => taskInput.focus(), 30);
     }
-    loadRunningApps();
     pollStatus();
   });
 
@@ -1201,7 +1178,6 @@
   // 初始化
   applyModeButtons();
   loadProviders();
-  loadRunningApps();
   pollStatus();
   setTimeout(() => taskInput.focus(), 80);
 })();
