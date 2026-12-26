@@ -70,11 +70,116 @@ pub fn preactivate_target_app(
     let start = Instant::now();
     while start.elapsed() < max_wait {
         if observer.has_target_window(app) {
+            std::thread::sleep(Duration::from_millis(120));
             return true;
         }
         std::thread::sleep(poll_interval);
     }
     true
+}
+
+/// 纯函数：当未显式指定 `--app` 时，从任务开头的明确“打开/启动/切换到 <应用>”意图中推断首步预激活应用，
+/// 省去首轮截取空桌面等待大模型返回 `open_app` 的整轮往返延迟。
+pub fn infer_preactivate_app_from_task(task: &str) -> Option<&'static str> {
+    let mut s = task.trim();
+    for polite in ["请帮我", "麻烦帮我", "帮我", "麻烦", "请先", "请", "先"] {
+        if let Some(rest) = s.strip_prefix(polite) {
+            s = rest.trim_start();
+        }
+    }
+    let lower_head = s.to_lowercase();
+    if let Some(rest) = lower_head.strip_prefix("please ") {
+        let consumed = s.len() - rest.len();
+        s = s[consumed..].trim_start();
+    }
+
+    const VERB_PREFIXES: &[&str] = &[
+        "切换到",
+        "切到",
+        "打开",
+        "启动",
+        "唤醒",
+        "进入",
+        "使用",
+        "去",
+        "在",
+        "用",
+        "switch to ",
+        "launch ",
+        "start ",
+        "open ",
+    ];
+
+    let lower = s.to_lowercase();
+    let mut after_verb: Option<&str> = None;
+    for vp in VERB_PREFIXES {
+        if lower.starts_with(vp) {
+            after_verb = Some(&s[vp.len()..]);
+            break;
+        }
+    }
+    let rest = after_verb?.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '【' | '】')
+    });
+    if rest.is_empty() {
+        return None;
+    }
+    let rest_lower = rest.to_lowercase();
+
+    const KNOWN_APPS: &[(&str, &str)] = &[
+        ("google chrome", "Google Chrome"),
+        ("microsoft edge", "Microsoft Edge"),
+        ("activity monitor", "Activity Monitor"),
+        ("system settings", "System Settings"),
+        ("文件资源管理器", "explorer"),
+        ("活动监视器", "Activity Monitor"),
+        ("企业微信", "企业微信"),
+        ("系统设置", "System Settings"),
+        ("腾讯会议", "TencentMeeting"),
+        ("提醒事项", "Reminders"),
+        ("文本编辑", "TextEdit"),
+        ("计算器", "Calculator"),
+        ("calculator", "Calculator"),
+        ("calc", "Calculator"),
+        ("备忘录", "Notes"),
+        ("记事本", "Notepad"),
+        ("notepad", "Notepad"),
+        ("微信", "WeChat"),
+        ("wechat", "WeChat"),
+        ("钉钉", "DingTalk"),
+        ("dingtalk", "DingTalk"),
+        ("飞书", "Feishu"),
+        ("feishu", "Feishu"),
+        ("lark", "Lark"),
+        ("访达", "Finder"),
+        ("finder", "Finder"),
+        ("日历", "Calendar"),
+        ("calendar", "Calendar"),
+        ("终端", "Terminal"),
+        ("terminal", "Terminal"),
+        ("iterm2", "iTerm2"),
+        ("iterm", "iTerm2"),
+        ("safari", "Safari"),
+        ("chrome", "Google Chrome"),
+        ("edge", "Microsoft Edge"),
+        ("notes", "Notes"),
+        ("preview", "Preview"),
+        ("keynote", "Keynote"),
+    ];
+
+    for &(kw, canonical) in KNOWN_APPS {
+        if let Some(tail) = rest_lower.strip_prefix(kw) {
+            if kw.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                && tail.chars().next().is_some_and(|next| {
+                    next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '.' | '/')
+                })
+            {
+                continue;
+            }
+            return Some(canonical);
+        }
+    }
+    None
 }
 
 /// 纯函数：判断一批动作是否需要执行帧差收敛等待。
@@ -624,7 +729,15 @@ pub async fn run_loop(
                 app,
                 observer,
                 input,
-                Duration::from_millis(120),
+                Duration::from_millis(80),
+                Duration::from_millis(1200),
+            );
+        } else if let Some(inferred_app) = infer_preactivate_app_from_task(&cfg.task) {
+            preactivate_target_app(
+                inferred_app,
+                observer,
+                input,
+                Duration::from_millis(80),
                 Duration::from_millis(1200),
             );
         }
@@ -1687,6 +1800,30 @@ mod tests {
                 reasoning_tokens: 15,
                 total_tokens: 2765,
             })
+        );
+    }
+
+    #[test]
+    fn test_infer_preactivate_app_from_task() {
+        assert_eq!(
+            infer_preactivate_app_from_task("打开计算器计算 1237 * 4565"),
+            Some("Calculator")
+        );
+        assert_eq!(
+            infer_preactivate_app_from_task("请帮我打开微信查看消息"),
+            Some("WeChat")
+        );
+        assert_eq!(
+            infer_preactivate_app_from_task("open Calculator and compute 2+2"),
+            Some("Calculator")
+        );
+        assert_eq!(
+            infer_preactivate_app_from_task("Open calc.xlsx"),
+            None
+        );
+        assert_eq!(
+            infer_preactivate_app_from_task("计算 1+1"),
+            None
         );
     }
 }
