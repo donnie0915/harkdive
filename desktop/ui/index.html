@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HarkDive</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="shell" class="shell expanded">
+    <!-- 展开态 -->
+    <div id="expanded-view" class="expanded-view">
+      <div class="titlebar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span id="status-dot" class="status-dot offline"></span>
+          <span class="brand-name">HarkDive</span>
+          <span id="daemon-badge" class="badge offline">未启动</span>
+        </div>
+        <div class="titlebar-actions">
+          <span class="hotkey-hint">⌘⇧H</span>
+          <button id="history-btn" class="mini-btn" title="最近执行指令" type="button">历史</button>
+          <button id="settings-btn" class="icon-btn" title="设置" type="button">⚙</button>
+          <button id="hide-btn" class="icon-btn" title="隐藏 (Esc)" type="button">×</button>
+        </div>
+      </div>
+
+      <div class="input-wrap">
+        <textarea
+          id="task-input"
+          rows="1"
+          placeholder="输入任务，支持拖拽文件或 ⌘V 粘贴截图/文件…（Enter 发送，↑↓ 历史）"
+          spellcheck="false"
+        ></textarea>
+      </div>
+
+      <div id="attachments-bar" class="attachments-bar hidden"></div>
+
+      <div class="controls">
+        <input
+          id="app-input"
+          class="app-input"
+          type="text"
+          list="running-apps-list"
+          placeholder="目标应用（可选）"
+          spellcheck="false"
+        />
+        <datalist id="running-apps-list"></datalist>
+        <div class="mode-toggle" role="group" aria-label="执行模式">
+          <button id="mode-fast" class="mode-btn active" type="button">极速</button>
+          <button id="mode-human" class="mode-btn" type="button">拟人</button>
+        </div>
+        <select id="provider-select" class="provider-select" aria-label="选择模型">
+          <option value="">自动（推荐）</option>
+        </select>
+        <select id="effort-select" class="effort-select" aria-label="思考等级" title="思考等级" disabled>
+          <option value="">默认档位</option>
+        </select>
+        <button id="send-btn" class="send-btn" type="button">发送 ↵</button>
+      </div>
+
+      <div id="history-panel" class="history-panel hidden">
+        <div class="history-head">
+          <span class="history-label">最近指令</span>
+          <button id="clear-history-btn" class="mini-btn" type="button">清空</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </div>
+
+      <div id="settings-panel" class="settings-panel hidden">
+        <div class="perm-row">
+          <span class="perm-label">系统权限</span>
+          <div class="perm-badges">
+            <span id="perm-ax" class="perm-badge">辅助功能：检测中</span>
+            <span id="perm-sr" class="perm-badge">屏幕录制：检测中</span>
+          </div>
+        </div>
+        <div class="perm-row">
+          <span class="perm-label">后台引擎</span>
+          <div class="perm-badges">
+            <span id="warm-agy" class="perm-badge">Gemini Helium：检测中</span>
+            <span id="warm-codex" class="perm-badge">Codex：检测中</span>
+          </div>
+        </div>
+        <label class="settings-toggle">
+          <input id="autostart-checkbox" type="checkbox" />
+          <span>登录时自动启动悬浮窗</span>
+        </label>
+        <div class="settings-actions">
+          <button id="open-config-btn" class="mini-btn" type="button">打开配置文件 (config.toml)</button>
+          <button id="open-traces-btn" class="mini-btn" type="button">执行记录</button>
+          <button id="restart-daemon-btn" class="mini-btn" type="button">重启后台服务</button>
+          <span id="settings-msg" class="settings-msg"></span>
+        </div>
+      </div>
+
+      <div id="result-panel" class="result-panel hidden">
+        <div class="result-head">
+          <span id="result-meta" class="result-meta"></span>
+          <div class="result-actions">
+            <button id="refill-btn" class="mini-btn" type="button" title="将上次指令填回输入框">重填</button>
+            <button id="trace-btn" class="mini-btn hidden" type="button" title="打开本次运行的截图与JSON留痕目录">留痕</button>
+            <button id="toggle-steps-btn" class="mini-btn hidden" type="button">步骤</button>
+            <button id="copy-btn" class="mini-btn" type="button">复制</button>
+            <button id="close-result-btn" class="icon-btn" type="button" title="收起结果">×</button>
+          </div>
+        </div>
+        <div id="result-body" class="result-body"></div>
+        <div id="steps-timeline" class="steps-timeline hidden"></div>
+      </div>
+    </div>
+
+    <!-- 收窄态（执行中防遮挡单行胶囊） -->
+    <div id="compact-view" class="compact-view hidden" data-tauri-drag-region>
+      <span class="pulse-dot" data-tauri-drag-region></span>
+      <span id="compact-text" class="compact-text" data-tauri-drag-region>准备中…</span>
+      <span id="compact-timer" class="compact-timer" data-tauri-drag-region>0.0s</span>
+      <button id="stop-btn" class="stop-btn" type="button">停止</button>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

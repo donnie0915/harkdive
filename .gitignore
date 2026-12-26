@@ -1,0 +1,25 @@
+# Rust & macOS 构建产物
+target/
+/dist/
+*.dmg
+*.zip
+*.dSYM/
+
+# 系统与编辑器噪声
+.DS_Store
+*.swp
+*.swo
+*~
+
+# 日志与临时文件
+*.log
+*.tmp
+/tmp/
+
+# 严禁提交本地密钥与私有配置
+.env
+.env.*
+config.local.toml
+*.pem
+*.p12
+*.key
