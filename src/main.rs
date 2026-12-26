@@ -1988,14 +1988,17 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                 },
             };
 
-            // 若用户显式用 --provider 指定了非默认主模型且未显式指定 --fast-provider，
+            // 若用户显式用 --provider / --model / --effort 指定了特定模型且未显式指定 --fast-provider，
             // 则尊重用户选择不自动套用全局 default fast_provider，避免 Fast-First 劫持显式指定模型。
-            let fast_name = if fast_provider.is_some() {
+            let explicit_fast = fast_provider.is_some();
+            let fast_name = if explicit_fast {
                 fast_provider.as_deref()
             } else if provider
                 .as_deref()
                 .map(|p| p != cfg.default_provider)
                 .unwrap_or(false)
+                || model.is_some()
+                || effort.is_some()
             {
                 None
             } else {
@@ -2003,8 +2006,9 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             };
             let fast_prov: Option<Arc<dyn ModelProvider>> = match fast_name {
                 Some(fn_name) if !fn_name.trim().is_empty() => {
-                    let fcfg = match cfg.get_provider(fn_name) {
-                        Ok(p) => p,
+                    let fcfg_opt = match cfg.get_provider(fn_name) {
+                        Ok(p) => Some(p),
+                        Err(_) if !explicit_fast => None,
                         Err(err) => {
                             let code = err.exit_code();
                             return (
@@ -2018,44 +2022,78 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                             );
                         }
                     };
-                    match fcfg.kind {
-                        ProviderKind::CodexCli if runtime.codex_pool.is_some() => {
-                            used_warm_codex = true;
-                            Some(Arc::new(WarmCodexProvider::new(
-                                fn_name,
-                                fcfg,
-                                None,
-                                Arc::clone(runtime.codex_pool.as_ref().unwrap()),
-                                Arc::clone(&task_thread_id),
-                                secrets.clone(),
-                            )))
-                        }
-                        ProviderKind::AgyCli if runtime.agy_pool.is_some() => {
-                            used_warm_agy = true;
-                            Some(Arc::new(WarmAgyAcpProvider::new(
-                                fn_name,
-                                fcfg,
-                                None,
-                                Arc::clone(runtime.agy_pool.as_ref().unwrap()),
-                                Arc::clone(&task_agy_session),
-                                secrets.clone(),
-                            )))
-                        }
-                        _ => match build_provider(fn_name, fcfg, None, secrets.clone()) {
-                            Ok(p) => Some(p),
-                            Err(err) => {
-                                let code = err.exit_code();
-                                return (
-                                    format_error(
-                                        cli.json,
-                                        code,
-                                        &redact_secrets(&err.to_string(), &secrets),
-                                    ),
-                                    String::new(),
-                                    code,
-                                );
+                    if let Some(fcfg) = fcfg_opt {
+                        let cli_available = match fcfg.kind {
+                            ProviderKind::CodexCli => {
+                                runtime.codex_pool.as_ref().is_some_and(|p| p.is_ready())
+                                    || fcfg
+                                        .cli_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p).is_file())
+                                    || find_cli_in_path("codex").is_some()
                             }
-                        },
+                            ProviderKind::AgyCli => {
+                                runtime.agy_pool.as_ref().is_some_and(|p| p.is_ready())
+                                    || fcfg
+                                        .cli_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p).is_file())
+                                    || find_cli_in_path("agy").is_some()
+                            }
+                            ProviderKind::ClaudeCli => {
+                                fcfg.cli_path
+                                    .as_deref()
+                                    .is_some_and(|p| Path::new(p).is_file())
+                                    || find_cli_in_path("claude").is_some()
+                            }
+                            _ => true,
+                        };
+                        if !cli_available && !explicit_fast {
+                            None
+                        } else {
+                            match fcfg.kind {
+                                ProviderKind::CodexCli if runtime.codex_pool.is_some() => {
+                                    used_warm_codex = true;
+                                    Some(Arc::new(WarmCodexProvider::new(
+                                        fn_name,
+                                        fcfg,
+                                        None,
+                                        Arc::clone(runtime.codex_pool.as_ref().unwrap()),
+                                        Arc::clone(&task_thread_id),
+                                        secrets.clone(),
+                                    )))
+                                }
+                                ProviderKind::AgyCli if runtime.agy_pool.is_some() => {
+                                    used_warm_agy = true;
+                                    Some(Arc::new(WarmAgyAcpProvider::new(
+                                        fn_name,
+                                        fcfg,
+                                        None,
+                                        Arc::clone(runtime.agy_pool.as_ref().unwrap()),
+                                        Arc::clone(&task_agy_session),
+                                        secrets.clone(),
+                                    )))
+                                }
+                                _ => match build_provider(fn_name, fcfg, None, secrets.clone()) {
+                                    Ok(p) => Some(p),
+                                    Err(_) if !explicit_fast => None,
+                                    Err(err) => {
+                                        let code = err.exit_code();
+                                        return (
+                                            format_error(
+                                                cli.json,
+                                                code,
+                                                &redact_secrets(&err.to_string(), &secrets),
+                                            ),
+                                            String::new(),
+                                            code,
+                                        );
+                                    }
+                                },
+                            }
+                        }
+                    } else {
+                        None
                     }
                 }
                 _ => None,

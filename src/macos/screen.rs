@@ -17,6 +17,9 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 72;
 pub const AX_ASSISTED_MAX_EDGE: u32 = 1280;
 pub const AX_ASSISTED_JPEG_QUALITY: u8 = 62;
 pub const AX_RICH_ELEMENT_THRESHOLD: usize = 5;
+pub const DOM_RICH_MAX_EDGE: u32 = 960;
+pub const DOM_RICH_JPEG_QUALITY: u8 = 54;
+pub const DOM_RICH_ELEMENT_THRESHOLD: usize = 35;
 pub const DIFF_THUMB_SIZE: u32 = 160;
 
 /// 统计排除窗口标题栏红/黄/绿按钮（`<= 16x16` 的 `AXButton`）后的有效 AX 业务控件数。
@@ -31,21 +34,34 @@ pub fn count_meaningful_ax_elements(elements: &[UiElement]) -> usize {
 }
 
 /// 根据当前有效 AX 控件数量自适应选择截图分辨率与 JPEG 质量。
-/// AX 控件丰富时降低分辨率与质量以减少模型视觉 token 与传输延迟。
+/// AX / DOM 控件越丰富，定位越依赖精确 `@eN` 而非像素估算，自动收紧图像体积以减少传输与云端视觉编码延迟。
 pub fn select_image_profile(element_count: usize) -> (u32, u8) {
-    if element_count >= AX_RICH_ELEMENT_THRESHOLD {
+    if element_count >= DOM_RICH_ELEMENT_THRESHOLD {
+        (DOM_RICH_MAX_EDGE, DOM_RICH_JPEG_QUALITY)
+    } else if element_count >= AX_RICH_ELEMENT_THRESHOLD {
         (AX_ASSISTED_MAX_EDGE, AX_ASSISTED_JPEG_QUALITY)
     } else {
         (DEFAULT_MAX_EDGE, DEFAULT_JPEG_QUALITY)
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_jpeg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+}
+
 /// 调起 macOS 原生 `/usr/sbin/screencapture -x` 捕获全屏或单窗口截图。
-/// 捕获单窗口时附加 `-o` 排除窗口阴影，确保图像像素边界与 `CGWindowBounds` 严格一致。
+/// 捕获单窗口时附加 `-o` 排除窗口阴影，确保图像像素边界与 `CGWindowBounds` 严格一致；
+/// 若目标路径为 `.jpg`/`.jpeg`，附加 `-t jpg` 原生直出 JPEG，免去数 MB 无损 Retina PNG 落盘与解码。
 #[cfg(target_os = "macos")]
 pub fn capture_to_file(window_id: Option<u32>, out_path: &Path) -> Result<(), HarkError> {
     let mut cmd = Command::new("/usr/sbin/screencapture");
     cmd.arg("-x"); // 静音无快门声
+    if is_jpeg_extension(out_path) {
+        cmd.args(["-t", "jpg"]);
+    }
     if let Some(wid) = window_id {
         cmd.arg("-o").arg("-l").arg(wid.to_string());
     }
@@ -78,8 +94,12 @@ pub fn format_screencapture_rect_arg(rect: &Rect) -> String {
 #[cfg(target_os = "macos")]
 pub fn capture_rect_to_file(rect: &Rect, out_path: &Path) -> Result<(), HarkError> {
     let rect_arg = format_screencapture_rect_arg(rect);
-    let output = Command::new("/usr/sbin/screencapture")
-        .arg("-x")
+    let mut cmd = Command::new("/usr/sbin/screencapture");
+    cmd.arg("-x");
+    if is_jpeg_extension(out_path) {
+        cmd.args(["-t", "jpg"]);
+    }
+    let output = cmd
         .arg("-R")
         .arg(&rect_arg)
         .arg(out_path)
@@ -510,7 +530,8 @@ mod tests {
         assert_eq!(select_image_profile(0), (DEFAULT_MAX_EDGE, DEFAULT_JPEG_QUALITY));
         assert_eq!(select_image_profile(4), (DEFAULT_MAX_EDGE, DEFAULT_JPEG_QUALITY));
         assert_eq!(select_image_profile(5), (AX_ASSISTED_MAX_EDGE, AX_ASSISTED_JPEG_QUALITY));
-        assert_eq!(select_image_profile(42), (AX_ASSISTED_MAX_EDGE, AX_ASSISTED_JPEG_QUALITY));
+        assert_eq!(select_image_profile(34), (AX_ASSISTED_MAX_EDGE, AX_ASSISTED_JPEG_QUALITY));
+        assert_eq!(select_image_profile(42), (DOM_RICH_MAX_EDGE, DOM_RICH_JPEG_QUALITY));
     }
 
     #[test]

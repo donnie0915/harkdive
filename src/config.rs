@@ -13,9 +13,9 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# HarkDive 配置文件（权限建议�
 # 支持环境变量 HARKDIVE_CONFIG 或 CLI 参数 --config 覆盖本文件路径
 
 default_provider = "agy_helium"
-# 默认启用双后台常驻热池中的 Antigravity Gemini Helium（~2.4s 极速直出，无需额外 fast_provider）
-# 可一键切换为 "codex" 并搭配下方 fast_provider = "codex_fast" 走 Codex 常驻热池双档路由
-# fast_provider = "codex_fast"
+# 默认开启 Fast-First 双档极速路由：本机存在 codex 时常规步骤优先走 codex_fast（低思考 fast 队列），
+# 遇复杂跨应用采集、界面停滞或解析异常自动升级至 default_provider；若未安装 codex 会自动静默回退主模型
+fast_provider = "codex_fast"
 
 human_mode = false
 # 默认 0.0 便于终端手动运行开箱即用；无人值守后台守护/定时任务建议显式传 --idle 20
@@ -245,7 +245,7 @@ impl Default for Config {
         );
         Self {
             default_provider: default_provider_name(),
-            fast_provider: None,
+            fast_provider: Some("codex_fast".to_string()),
             human_mode: false,
             idle_threshold_secs: default_idle_threshold(),
             max_steps: default_max_steps(),
@@ -507,7 +507,7 @@ mod tests {
     fn test_default_config_parses_cleanly() {
         let cfg: Config = toml::from_str(DEFAULT_CONFIG_TOML).expect("默认配置模板应合法");
         assert_eq!(cfg.default_provider, "agy_helium");
-        assert_eq!(cfg.fast_provider, None);
+        assert_eq!(cfg.fast_provider.as_deref(), Some("codex_fast"));
         assert_eq!(cfg.idle_threshold_secs, 0.0);
         assert_eq!(cfg.frame_settle_max_ms, 900);
         assert_eq!(cfg.frame_settle_interval_ms, 100);
@@ -535,7 +535,7 @@ mod tests {
         let mem_default = Config::default();
         assert_eq!(mem_default.default_provider, "agy_helium");
         assert_eq!(mem_default.idle_threshold_secs, 0.0);
-        assert_eq!(mem_default.fast_provider, None);
+        assert_eq!(mem_default.fast_provider.as_deref(), Some("codex_fast"));
         assert_eq!(mem_default.providers["codex_fast"].reasoning_effort.as_deref(), Some("low"));
         assert_eq!(mem_default.providers["agy_helium"].reasoning_effort, None);
         assert_eq!(mem_default.providers.len(), 6);

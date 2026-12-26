@@ -193,6 +193,85 @@ pub fn infer_preactivate_app_from_task(task: &str) -> Option<&'static str> {
     None
 }
 
+/// 纯函数：从任务开头的明确“打开/访问/浏览 <URL>”意图中提取首步直达网址与可选目标浏览器，
+/// 省去首轮截屏调用大模型再返回 `open_url` 的整轮往返延迟。
+pub fn infer_preactivate_url_from_task(task: &str) -> Option<(String, Option<&'static str>)> {
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let url_pos = lower
+        .find("https://")
+        .into_iter()
+        .chain(lower.find("http://"))
+        .min()?;
+
+    // URL 必须出现在任务前半段（<= 48 字节偏移），且前缀包含明确的打开/访问动词（排除“把链接发给某人”）
+    if url_pos > 48 {
+        return None;
+    }
+    let prefix = trimmed[..url_pos].trim();
+    let prefix_lower = prefix.to_lowercase();
+    if !prefix.is_empty() {
+        const URL_VERBS: &[&str] = &[
+            "打开",
+            "访问",
+            "浏览",
+            "进入",
+            "查看",
+            "检查",
+            "测试",
+            "看看",
+            "去",
+            "open",
+            "visit",
+            "browse",
+            "go to",
+            "goto",
+            "navigate",
+        ];
+        if !URL_VERBS.iter().any(|v| prefix_lower.contains(v)) {
+            return None;
+        }
+        if ["发给", "发送给", "回复", "转发"].iter().any(|k| prefix.contains(k)) {
+            return None;
+        }
+    }
+
+    let after_url = &trimmed[url_pos..];
+    let raw_token: String = after_url
+        .chars()
+        .take_while(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '"' | '\'' | '“' | '”' | '「' | '」' | '【' | '】' | '，' | '。' | '；'
+                        | '！' | '？' | '）' | ')' | '>' | ']'
+                )
+                && (c as u32) < 0x2E80 // 遇到紧贴的中文字符（如 "https://example.com看看"）立即截断
+        })
+        .collect();
+    let clean_url = raw_token
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        .to_string();
+    if clean_url.len() <= "https://a.b".len() || clean_url.chars().any(|c| c.is_control()) {
+        return None;
+    }
+
+    let browser = if prefix_lower.contains("chrome") {
+        Some("Google Chrome")
+    } else if prefix_lower.contains("safari") {
+        Some("Safari")
+    } else if prefix_lower.contains("edge") {
+        Some("Microsoft Edge")
+    } else {
+        None
+    };
+
+    Some((clean_url, browser))
+}
+
 /// 纯函数：判断一批动作是否需要执行帧差收敛等待。
 /// 仅包含 `Wait` / `AssertWindow` / `Move` / `ReadClipboard` / `WriteClipboardImage` / `WriteClipboardFiles` / `FindRecentFiles` / `Remember` 时不会引发显著 UI 状态切换，跳过等待以提速。
 pub fn batch_needs_frame_settle(actions: &[Action]) -> bool {
@@ -410,16 +489,16 @@ impl MacOsObserver {
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    let tmp_png = std::env::temp_dir()
-                        .join(format!("harkdive-cap-{}-{nanos}.png", std::process::id()));
-                    let _png_guard = TempPngGuard(tmp_png.clone());
+                    let tmp_jpg = std::env::temp_dir()
+                        .join(format!("harkdive-cap-{}-{nanos}.jpg", std::process::id()));
+                    let _jpg_guard = TempPngGuard(tmp_jpg.clone());
                     let cap_res = if has_overlay {
-                        screen::capture_rect_to_file(&region, &tmp_png)
+                        screen::capture_rect_to_file(&region, &tmp_jpg)
                     } else {
-                        screen::capture_to_file(target_wid, &tmp_png)
+                        screen::capture_to_file(target_wid, &tmp_jpg)
                     };
                     if cap_res.is_ok() {
-                        image::open(&tmp_png).ok()
+                        image::open(&tmp_jpg).ok()
                     } else {
                         None
                     }
@@ -597,16 +676,16 @@ impl Observer for MacOsObserver {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_png = std::env::temp_dir()
-            .join(format!("harkdive-thumb-{}-{nanos}.png", std::process::id()));
-        let thumb = if screen::capture_to_file(wid, &tmp_png).is_ok() {
-            image::open(&tmp_png)
+        let tmp_jpg = std::env::temp_dir()
+            .join(format!("harkdive-thumb-{}-{nanos}.jpg", std::process::id()));
+        let thumb = if screen::capture_to_file(wid, &tmp_jpg).is_ok() {
+            image::open(&tmp_jpg)
                 .ok()
                 .map(|img| screen::make_diff_thumb(&img))
         } else {
             None
         };
-        let _ = fs::remove_file(&tmp_png);
+        let _ = fs::remove_file(&tmp_jpg);
         thumb
     }
 }
@@ -878,6 +957,10 @@ pub async fn run_loop(
                 Duration::from_millis(80),
                 Duration::from_millis(1200),
             );
+        } else if let Some((url, browser_opt)) = infer_preactivate_url_from_task(&cfg.task) {
+            if input.open_url(&url, browser_opt).is_ok() {
+                std::thread::sleep(Duration::from_millis(550));
+            }
         } else if let Some(inferred_app) = infer_preactivate_app_from_task(&cfg.task) {
             preactivate_target_app(
                 inferred_app,
@@ -1994,6 +2077,19 @@ mod tests {
         );
         assert_eq!(
             infer_preactivate_app_from_task("计算 1+1"),
+            None
+        );
+
+        assert_eq!(
+            infer_preactivate_url_from_task("打开https://example.com/home 看看页面有什么问题"),
+            Some(("https://example.com/home".to_string(), None))
+        );
+        assert_eq!(
+            infer_preactivate_url_from_task("用 Chrome 打开 https://github.com/trending，查看第一名"),
+            Some(("https://github.com/trending".to_string(), Some("Google Chrome")))
+        );
+        assert_eq!(
+            infer_preactivate_url_from_task("把链接发给张三 https://example.com"),
             None
         );
     }
