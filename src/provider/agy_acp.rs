@@ -1226,8 +1226,11 @@ impl ModelProvider for WarmAgyAcpProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1336,6 +1339,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_agy_acp_pool_mock_warmup_reuse_and_self_heal() {
         let nanos = SystemTime::now()
@@ -1489,6 +1493,7 @@ for line in sys.stdin:
         assert!(!is_transient_acp_error("bad request: missing sessionId"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_agy_acp_pool_retries_on_transient_eof_response() {
         let nanos = SystemTime::now()
@@ -1571,6 +1576,7 @@ for line in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_agy_acp_session_rotates_after_max_turns() {
         use std::collections::BTreeMap;

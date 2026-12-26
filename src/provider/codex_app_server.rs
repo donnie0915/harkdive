@@ -976,6 +976,7 @@ mod tests {
         assert_eq!(parse_app_server_line("not-json"), AppServerEvent::Ignore);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_pool_warmup_reuse_and_crash_self_heal() {
         let nanos = SystemTime::now()

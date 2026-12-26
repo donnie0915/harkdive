@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 
 use harkdive::agent::loop_runner::{run_loop, LoopConfig, Observer};
 use harkdive::config::{ProviderConfig, ProviderKind};
-use harkdive::macos::input::InputController;
+use harkdive::platform::input::InputController;
 use harkdive::provider::{
     build_provider, BoxFuture, ModelProvider, ModelRequest, ProviderRouter,
 };

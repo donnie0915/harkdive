@@ -1,0 +1,318 @@
+//! Windows UI Automation（`IUIAutomation`）原生控件树提取、标准角色映射与窗口置顶/断言。
+
+use std::collections::VecDeque;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ValuePatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
+
+pub use crate::macos::ax::{
+    clean_invisible_chars, format_elements_for_prompt, is_oversized_empty_placeholder,
+    label_limit_for_role, matches_window_substr, needle_matches_app_identity, FocusWindowOutcome,
+};
+use crate::types::{HarkError, Rect, UiElement, WindowInfo};
+use crate::windows::state;
+
+const MAX_ELEMENTS: usize = 320;
+const MAX_VISITED: usize = 3200;
+
+/// 将 UI Automation `ControlTypeId` 映射为与 Prompt 一致的标准语义角色名。
+pub fn uia_control_type_to_role(control_type: i32) -> Option<&'static str> {
+    match control_type {
+        x if x == UIA_ButtonControlTypeId.0 => Some("AXButton"),
+        x if x == UIA_EditControlTypeId.0 => Some("AXTextField"),
+        x if x == UIA_DocumentControlTypeId.0 => Some("AXTextArea"),
+        x if x == UIA_CheckBoxControlTypeId.0 => Some("AXCheckBox"),
+        x if x == UIA_RadioButtonControlTypeId.0 => Some("AXRadioButton"),
+        x if x == UIA_ComboBoxControlTypeId.0 => Some("AXComboBox"),
+        x if x == UIA_HyperlinkControlTypeId.0 => Some("AXLink"),
+        x if x == UIA_MenuItemControlTypeId.0 => Some("AXMenuItem"),
+        x if x == UIA_TabItemControlTypeId.0 => Some("AXTab"),
+        x if x == UIA_TextControlTypeId.0 => Some("AXStaticText"),
+        x if x == UIA_ListItemControlTypeId.0 => Some("AXRow"),
+        x if x == UIA_DataItemControlTypeId.0 => Some("AXCell"),
+        x if x == UIA_TreeItemControlTypeId.0 => Some("AXRow"),
+        x if x == UIA_SliderControlTypeId.0 => Some("AXSlider"),
+        x if x == UIA_SpinnerControlTypeId.0 => Some("AXIncrementor"),
+        _ => None,
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn init_com_for_thread() {
+    // 忽略 RPC_E_CHANGED_MODE（当前线程已被初始化为 STA 等模式，仍可正常使用 UIA）
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn read_value_pattern(el: &IUIAutomationElement) -> String {
+    unsafe {
+        let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) else {
+            return String::new();
+        };
+        let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() else {
+            return String::new();
+        };
+        vp.CurrentValue()
+            .map(|b| clean_invisible_chars(&b.to_string()))
+            .unwrap_or_default()
+    }
+}
+
+/// 使用 UI Automation 对指定窗口 `HWND`（或桌面）执行带深度与数量上限的 BFS 提取。
+pub fn extract_elements_for_window(
+    window_id: Option<u32>,
+    region: &Rect,
+    max_depth: usize,
+) -> Vec<UiElement> {
+    state::ensure_dpi_aware();
+    init_com_for_thread();
+
+    let automation: IUIAutomation = unsafe {
+        match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => return Vec::new(),
+        }
+    };
+
+    let root = unsafe {
+        if let Some(wid) = window_id {
+            let hwnd = HWND(wid as usize as *mut std::ffi::c_void);
+            match automation.ElementFromHandle(hwnd) {
+                Ok(el) => el,
+                Err(_) => return Vec::new(),
+            }
+        } else {
+            match automation.GetRootElement() {
+                Ok(el) => el,
+                Err(_) => return Vec::new(),
+            }
+        }
+    };
+
+    let walker = unsafe {
+        match automation.ControlViewWalker() {
+            Ok(w) => w,
+            Err(_) => return Vec::new(),
+        }
+    };
+
+    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+    let mut elements = Vec::new();
+    let mut visited = 0usize;
+    let effective_max_depth = max_depth.clamp(1, 20);
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if elements.len() >= MAX_ELEMENTS || visited >= MAX_VISITED {
+            break;
+        }
+        visited += 1;
+
+        let (role_opt, bounds_opt, title, value) = unsafe {
+            let ct = node.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+            let role = uia_control_type_to_role(ct);
+            let rect = node.CurrentBoundingRectangle().ok().and_then(|r| {
+                let w = (r.right - r.left) as f64;
+                let h = (r.bottom - r.top) as f64;
+                if w >= 2.0 && h >= 2.0 && w.is_finite() && h.is_finite() {
+                    Some(Rect::new(r.left as f64, r.top as f64, w, h))
+                } else {
+                    None
+                }
+            });
+            let name = node
+                .CurrentName()
+                .map(|b| clean_invisible_chars(&b.to_string()))
+                .unwrap_or_default();
+            let val = if matches!(role, Some("AXTextField" | "AXTextArea" | "AXComboBox")) {
+                read_value_pattern(&node)
+            } else {
+                String::new()
+            };
+            (role, rect, name, val)
+        };
+
+        if let (Some(role), Some(bounds)) = (role_opt, bounds_opt) {
+            if depth > 0 && region.intersect(&bounds).is_some() {
+                let limit = label_limit_for_role(role);
+                let title_t = truncate_chars(&title, limit);
+                let value_t = truncate_chars(&value, limit);
+                let has_label = !title_t.is_empty() || !value_t.is_empty();
+                let is_input = matches!(
+                    role,
+                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXCheckBox" | "AXRadioButton"
+                );
+                if (has_label || is_input)
+                    && !is_oversized_empty_placeholder(role, has_label, &bounds)
+                {
+                    let ref_id = format!("@e{}", elements.len() + 1);
+                    let norm_center = bounds.norm_center_in(region);
+                    let norm_bounds = bounds.norm_bounds_in(region);
+                    elements.push(UiElement {
+                        ref_id,
+                        role: role.to_string(),
+                        title: title_t,
+                        value: value_t,
+                        description: String::new(),
+                        bounds,
+                        norm_center,
+                        norm_bounds,
+                    });
+                }
+            }
+        }
+
+        if depth < effective_max_depth && elements.len() < MAX_ELEMENTS && visited < MAX_VISITED {
+            unsafe {
+                let mut child_opt = walker.GetFirstChildElement(&node).ok();
+                while let Some(child) = child_opt {
+                    if visited + queue.len() >= MAX_VISITED {
+                        break;
+                    }
+                    let next = walker.GetNextSiblingElement(&child).ok();
+                    queue.push_back((child, depth + 1));
+                    child_opt = next;
+                }
+            }
+        }
+    }
+
+    elements
+}
+
+/// 激活并置顶匹配 `app_name`（及可选 `title_contains`）的目标窗口。
+/// 若目标窗口最小化，自动调用 `ShowWindow(hwnd, SW_RESTORE)` 恢复。
+pub fn raise_matching_window(
+    app_name: &str,
+    title_contains: Option<&str>,
+) -> Result<FocusWindowOutcome, HarkError> {
+    state::ensure_dpi_aware();
+    let trimmed_app = app_name.trim();
+    if trimmed_app.is_empty() {
+        return Err(HarkError::InvalidInput("focus_window 缺少 app 参数".to_string()));
+    }
+    let needles = state::build_app_needles(trimmed_app);
+    let title_needle = title_contains
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+
+    let windows = state::list_windows(false);
+    let mut app_windows: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|w| {
+            let owner = w.owner_name.to_lowercase();
+            let title = w.title.to_lowercase();
+            needles
+                .iter()
+                .any(|n| owner == *n || owner.contains(n) || title.contains(n))
+        })
+        .collect();
+
+    if app_windows.is_empty() {
+        return Ok(FocusWindowOutcome {
+            matched: false,
+            message: format!("未找到运行中的目标应用窗口: {trimmed_app}"),
+        });
+    }
+
+    // 若指定了 title_contains，优先精确匹配标题
+    let chosen: Option<&WindowInfo> = if let Some(ref tn) = title_needle {
+        app_windows
+            .iter()
+            .copied()
+            .find(|w| w.title.to_lowercase().contains(tn))
+            .or_else(|| {
+                app_windows
+                    .iter()
+                    .copied()
+                    .find(|w| needle_matches_app_identity(trimmed_app, &w.owner_name, tn))
+            })
+    } else {
+        // 未指定标题时按窗口面积从大到小选主窗口
+        app_windows.sort_by(|a, b| {
+            let area_a = a.bounds.width * a.bounds.height;
+            let area_b = b.bounds.width * b.bounds.height;
+            area_b
+                .partial_cmp(&area_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        app_windows.first().copied()
+    };
+
+    let Some(win) = chosen else {
+        let titles: Vec<String> = app_windows
+            .iter()
+            .filter(|w| !w.title.is_empty())
+            .take(6)
+            .map(|w| w.title.clone())
+            .collect();
+        return Ok(FocusWindowOutcome {
+            matched: false,
+            message: format!(
+                "未匹配到标题包含 \"{}\" 的窗口；当前可见窗口: {}",
+                title_contains.unwrap_or(""),
+                titles.join(" | ")
+            ),
+        });
+    };
+
+    let hwnd = HWND(win.id as usize as *mut std::ffi::c_void);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    let label = if win.title.is_empty() {
+        format!("[{}]", win.owner_name)
+    } else {
+        format!("[{} | {}]", win.owner_name, win.title)
+    };
+    Ok(FocusWindowOutcome {
+        matched: true,
+        message: format!("已置顶窗口 {label}"),
+    })
+}
+
+/// 断言当前目标窗口标题/应用名包含 `substr`；否则返回 `SafetyAbort`（退出码 5）。
+pub fn assert_window_title(app_filter: Option<&str>, substr: &str) -> Result<WindowInfo, HarkError> {
+    let win = state::find_target_window(app_filter).ok_or_else(|| {
+        HarkError::SafetyAbort(format!(
+            "窗口断言失败：未找到可见目标窗口（预期包含 \"{substr}\"）"
+        ))
+    })?;
+    if matches_window_substr(&win.owner_name, &win.title, substr) {
+        Ok(win)
+    } else {
+        Err(HarkError::SafetyAbort(format!(
+            "窗口断言失败：当前窗口为 [{} | {}]，不包含 \"{}\"",
+            win.owner_name, win.title, substr
+        )))
+    }
+}

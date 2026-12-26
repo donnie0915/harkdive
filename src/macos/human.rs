@@ -90,6 +90,13 @@ pub fn generate_mouse_path<R: Rng + ?Sized>(
     path
 }
 
+/// 判断鼠标实际位置相对预期位置是否超出物理接管阈值。
+pub fn is_user_takeover(expected: (f64, f64), actual: (f64, f64), threshold_px: f64) -> bool {
+    let dx = actual.0 - expected.0;
+    let dy = actual.1 - expected.1;
+    (dx * dx + dy * dy).sqrt() > threshold_px
+}
+
 /// 生成单步鼠标移动延时（毫秒）：起止较慢、中段较快。
 pub fn mouse_step_delay_ms<R: Rng + ?Sized>(index: usize, total: usize, rng: &mut R) -> u64 {
     if total <= 1 {

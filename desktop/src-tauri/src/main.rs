@@ -419,7 +419,9 @@ pub fn locate_harkdive_bin() -> PathBuf {
             candidates.push(d.join("harkdive.exe"));
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local).join("harkdive").join("harkdive.exe"));
+            let local_p = PathBuf::from(&local);
+            candidates.push(local_p.join("Programs").join("HarkDive").join("harkdive.exe"));
+            candidates.push(local_p.join("harkdive").join("harkdive.exe"));
         }
         select_harkdive_bin(env_bin.as_deref(), &candidates, "harkdive.exe")
     }
@@ -895,8 +897,13 @@ fn resolve_harkdive_config_path() -> Result<PathBuf, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return Ok(PathBuf::from(appdata).join("harkdive").join("config.toml"));
+            }
+        }
         let base = std::env::var("USERPROFILE")
-            .map_err(|_| "无法解析 USERPROFILE 目录".to_string())?;
+            .map_err(|_| "无法解析 APPDATA 或 USERPROFILE 目录".to_string())?;
         Ok(PathBuf::from(base).join(".config").join("harkdive").join("config.toml"))
     }
     #[cfg(not(target_os = "windows"))]

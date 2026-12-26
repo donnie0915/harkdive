@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::macos::ax;
-use crate::macos::clipboard::{truncate_chars, ClipboardKind, ClipboardSnapshot, MAX_CLIPBOARD_TEXT_CHARS};
-use crate::macos::human;
-use crate::macos::input::InputController;
+use crate::platform::ax;
+use crate::platform::clipboard::{truncate_chars, ClipboardKind, ClipboardSnapshot, MAX_CLIPBOARD_TEXT_CHARS};
+use crate::platform::human;
+use crate::platform::input::InputController;
 use crate::types::{
     norm_to_point, Action, ActionLog, HarkError, Observation, Target, UiElement,
 };
@@ -292,7 +292,7 @@ where
                 });
             }
             Action::OpenUrl { url, app } => {
-                let valid = crate::macos::input::validate_open_url(url)?;
+                let valid = crate::platform::input::validate_open_url(url)?;
                 if !opts.dry_run {
                     input.open_url(&valid, app.as_deref())?;
                 }
@@ -579,7 +579,7 @@ where
                     clipboard_has_pending_image = false;
                     input.type_text(text, *submit, opts.human_mode)?;
                     // 仅当确实可能动用剪贴板时标记脏位，批量末尾/遇 ReadClipboard 再统一同步 1 次
-                    if !crate::macos::input::should_use_direct_unicode_typing(text, opts.human_mode)
+                    if !crate::platform::input::should_use_direct_unicode_typing(text, opts.human_mode)
                     {
                         dirty_clipboard_from_typing = true;
                     }
@@ -707,7 +707,7 @@ pub fn default_window_checker(app_filter: Option<&str>, substr: &str) -> Result<
 }
 
 fn is_paste_key_combo(keys: &[String]) -> bool {
-    let expanded = crate::macos::input::expand_key_tokens(keys);
+    let expanded = crate::platform::input::expand_key_tokens(keys);
     let has_v = expanded.iter().any(|k| k.eq_ignore_ascii_case("v"));
     let has_mod = expanded.iter().any(|k| {
         matches!(
@@ -864,7 +864,7 @@ mod tests {
     fn test_focus_window_unmatched_aborts_remaining_batch_actions() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::agent::loop_runner::empty_observation;
-        use crate::macos::ax::FocusWindowOutcome;
+        use crate::platform::ax::FocusWindowOutcome;
         use crate::types::MouseButton;
 
         struct UnmatchedFocusInput {

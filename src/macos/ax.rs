@@ -1,10 +1,15 @@
 //! Accessibility（AXUIElement）树提取、`@eN` 编号、坐标归一化与窗口标题断言。
 
+#[cfg(target_os = "macos")]
 use std::collections::{HashSet, VecDeque};
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
+#[cfg(target_os = "macos")]
 use std::ptr;
 
+#[cfg(target_os = "macos")]
 use crate::macos::state;
+#[cfg(target_os = "macos")]
 use crate::macos::sys::{
     cf_string, cf_string_to_rust, kCFBooleanTrue, CfRef, CFArrayGetCount, CFArrayGetTypeID,
     CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID, AXError,
@@ -12,9 +17,12 @@ use crate::macos::sys::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXValueGetTypeID, AXValueGetValue, CGPoint,
     CGSize, kAXErrorSuccess, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
-use crate::types::{HarkError, Rect, UiElement, WindowInfo};
+#[cfg(target_os = "macos")]
+use crate::types::{HarkError, WindowInfo};
+use crate::types::{Rect, UiElement};
 
 /// 默认保留的交互/语义控件角色集合。
+#[cfg(target_os = "macos")]
 const INTERESTING_ROLES: &[&str] = &[
     "AXButton",
     "AXTextField",
@@ -37,6 +45,7 @@ const INTERESTING_ROLES: &[&str] = &[
 ];
 
 /// Chrome / Electron / 复杂桌面应用常见的空布局穿透容器角色（无文本时不消耗有效深度）。
+#[cfg(target_os = "macos")]
 const TRANSPARENT_CONTAINER_ROLES: &[&str] = &[
     "AXGroup",
     "AXScrollArea",
@@ -50,8 +59,11 @@ const TRANSPARENT_CONTAINER_ROLES: &[&str] = &[
     "AXGenericElement",
 ];
 
+#[cfg(target_os = "macos")]
 const MAX_ELEMENTS: usize = 320;
+#[cfg(target_os = "macos")]
 const MAX_VISITED: usize = 3200;
+#[cfg(target_os = "macos")]
 const MAX_RAW_DEPTH: usize = 28;
 
 /// 纯函数：清洗零宽与隐形格式字符（防水印/隐形字符干扰文本匹配与模型识别），压缩换行并 trim。
@@ -73,6 +85,7 @@ pub fn clean_invisible_chars(s: &str) -> String {
 }
 
 /// 静默唤醒 Chromium / Electron 应用的网页 DOM 无障碍树。
+#[cfg(target_os = "macos")]
 fn enable_enhanced_ui(app_el: AXUIElementRef) {
     if let Some(attr) = cf_string("AXEnhancedUserInterface") {
         unsafe {
@@ -81,6 +94,7 @@ fn enable_enhanced_ui(app_el: AXUIElementRef) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ax_copy_attr(el: AXUIElementRef, attr: &str) -> Option<CfRef> {
     let cf_attr = cf_string(attr)?;
     let mut val = ptr::null();
@@ -92,6 +106,7 @@ fn ax_copy_attr(el: AXUIElementRef, attr: &str) -> Option<CfRef> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ax_attr_string(el: AXUIElementRef, attr: &str) -> String {
     ax_copy_attr(el, attr)
         .and_then(|v| cf_string_to_rust(v.as_ptr()))
@@ -99,6 +114,7 @@ fn ax_attr_string(el: AXUIElementRef, attr: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
 fn ax_attr_point(el: AXUIElementRef, attr: &str) -> Option<(f64, f64)> {
     let v = ax_copy_attr(el, attr)?;
     unsafe {
@@ -118,6 +134,7 @@ fn ax_attr_point(el: AXUIElementRef, attr: &str) -> Option<(f64, f64)> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ax_attr_size(el: AXUIElementRef, attr: &str) -> Option<(f64, f64)> {
     let v = ax_copy_attr(el, attr)?;
     unsafe {
@@ -137,6 +154,7 @@ fn ax_attr_size(el: AXUIElementRef, attr: &str) -> Option<(f64, f64)> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ax_attr_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
     let v = ax_copy_attr(el, attr)?;
     unsafe {
@@ -147,6 +165,7 @@ fn ax_attr_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ax_window_rect(win: AXUIElementRef) -> Option<Rect> {
     let (x, y) = ax_attr_point(win, "AXPosition")?;
     let (w, h) = ax_attr_size(win, "AXSize")?;
@@ -205,6 +224,7 @@ pub fn label_limit_for_role(role: &str) -> usize {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -216,6 +236,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 
 /// 广度优先（BFS）遍历 AX 树并采集 `@eN` 控件。
 /// 使用 `CfRef::retain` 安全持有跨节点生命周期的 `AXUIElementRef`，并穿透空布局容器。
+#[cfg(target_os = "macos")]
 fn bfs_extract_ax(
     queue: &mut VecDeque<(CfRef, usize, usize)>,
     region: &Rect,
@@ -318,6 +339,7 @@ fn bfs_extract_ax(
 
 /// 从指定 PID 的应用中提取落于 `region` 内的可见可交互 AX 控件。
 /// 若当前进程缺少 Auxiliary 权限，则返回空列表（不会崩溃或弹窗）。
+#[cfg(target_os = "macos")]
 pub fn extract_elements_for_pid(pid: i32, region: &Rect, max_depth: usize) -> Vec<UiElement> {
     extract_elements_for_pid_in_windows(pid, region, &[], max_depth)
 }
@@ -331,6 +353,7 @@ pub struct FocusWindowOutcome {
 
 /// 扫描应用顶层直接 `AXChildren`（最多前 32 个），将活跃的原生 `AXMenu` 弹出菜单入队，
 /// 使右键上下文菜单项可直接获得 `@eN` 编号。
+#[cfg(target_os = "macos")]
 fn enqueue_active_menus(
     app_el: AXUIElementRef,
     queue: &mut VecDeque<(CfRef, usize, usize)>,
@@ -367,6 +390,7 @@ fn enqueue_active_menus(
 
 /// 仅从允许的前景窗口矩形集合（主窗口 + 严格位于其前的浮层/弹窗/Sheet）内提取 AX 控件，
 /// 彻底屏蔽被遮挡后台窗口的幽灵控件。
+#[cfg(target_os = "macos")]
 pub fn extract_elements_for_pid_in_windows(
     pid: i32,
     region: &Rect,
@@ -483,6 +507,7 @@ pub fn extract_elements_for_pid_in_windows(
 
 /// 过滤无标签且已被更细子控件覆盖的空布局容器（`AXRow` / `AXCell`），并重新连续编号 `@e1..`。
 /// 若某个 `AXRow`/`AXCell` 自身带标签，或内部没有更细子控件（如自定义绘制列表项），则完整保留。
+#[cfg(any(target_os = "macos", test))]
 fn prune_empty_wrapper_containers(elements: &mut Vec<UiElement>) {
     let snapshot: Vec<(String, Rect, bool)> = elements
         .iter()
@@ -601,6 +626,7 @@ pub fn matches_window_substr(owner_name: &str, title: &str, substr: &str) -> boo
 }
 
 /// 在所有窗口中按应用名（含中英文别名）查找匹配的进程信息 `(pid, owner_name)`。
+#[cfg(target_os = "macos")]
 fn find_app_pid(app_name: &str) -> Option<(i32, String)> {
     let trimmed = app_name.trim();
     if trimmed.is_empty() {
@@ -651,6 +677,7 @@ pub fn classify_tab_matches(matches: Vec<String>) -> TabMatchDecision {
     }
 }
 
+#[cfg(target_os = "macos")]
 enum TabMatchOutcome {
     Pressed(String),
     Ambiguous(Vec<String>),
@@ -659,6 +686,7 @@ enum TabMatchOutcome {
 
 /// 在指定窗口浅层标签栏中查找匹配 `needle_low` 的 `AXRadioButton`/`AXTabButton`；
 /// 仅当唯一命中 1 个标签页时执行 `AXPress` 直达，多重歧义绝不盲切。
+#[cfg(target_os = "macos")]
 fn try_press_unique_matching_tab(win: AXUIElementRef, needle_low: &str) -> TabMatchOutcome {
     const MAX_TAB_SCAN: usize = 160;
     const MAX_TAB_DEPTH: usize = 6;
@@ -751,6 +779,7 @@ fn try_press_unique_matching_tab(win: AXUIElementRef, needle_low: &str) -> TabMa
 /// 激活目标应用，并在指定 `title_contains` 时通过 AX 遍历窗口并置顶匹配窗口。
 /// 若窗口标题未命中，尝试在首个非最小化主窗口中唯一定位匹配标签页并 `AXPress` 直达；
 /// 若未命中或存在多个同名候选标签页，返回 `matched: false` 由执行器中止同批后续输入防误发。
+#[cfg(target_os = "macos")]
 pub fn raise_matching_window(
     app_name: &str,
     title_contains: Option<&str>,
@@ -1056,6 +1085,7 @@ pub fn raise_matching_window(
 }
 
 /// 断言当前目标窗口（或前台窗口）标题/应用名包含 `substr`；否则返回 `SafetyAbort`（退出码 5）。
+#[cfg(target_os = "macos")]
 pub fn assert_window_title(app_filter: Option<&str>, substr: &str) -> Result<WindowInfo, HarkError> {
     let win = state::find_target_window(app_filter).ok_or_else(|| {
         HarkError::SafetyAbort(format!(

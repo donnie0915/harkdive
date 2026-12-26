@@ -5,16 +5,18 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 
 use crate::agent::executor::{execute_batch_with_memory, BatchOutcome, ExecOptions, SessionMemory};
 use crate::config::{redact_secrets, write_private_file};
-use crate::macos::ax;
-use crate::macos::input::InputController;
-use crate::macos::screen::{self, FrameStability};
-use crate::macos::state;
+use crate::platform::ax;
+use crate::platform::input::InputController;
+use crate::platform::screen::{self, FrameStability};
+use crate::platform::state;
 use crate::provider::{
     build_system_prompt, build_user_prompt_with_context, parse_action_batch, ModelRequest,
     ProviderRouter,
@@ -24,7 +26,7 @@ use crate::types::{
     TokenUsage,
 };
 
-/// 观测器抽象，生产使用 `MacOsObserver`，测试使用 Mock 实现。
+/// 观测器抽象，生产使用 `DefaultObserver`（macOS 为 `MacOsObserver`，Windows 为 `WindowsObserver`），测试使用 Mock 实现。
 pub trait Observer: Send + Sync {
     fn preflight(&self, idle_threshold: f64) -> Result<(), HarkError>;
     fn observe(
@@ -133,9 +135,11 @@ fn notify_step(cb: Option<&StepCallback>, rec: &StepRecord) {
 }
 
 /// 真实 macOS 混合感知观测器（AX-First + screencapture + SoM）。
+#[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 pub struct MacOsObserver;
 
+#[cfg(target_os = "macos")]
 impl MacOsObserver {
     /// 供 `snapshot` 子命令复用：执行单次观测，同时可选返回原图与 SoM JPEG。
     pub fn observe_full(
@@ -274,6 +278,7 @@ impl MacOsObserver {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Observer for MacOsObserver {
     fn preflight(&self, idle_threshold: f64) -> Result<(), HarkError> {
         let mut missing = Vec::new();
@@ -371,6 +376,168 @@ impl Observer for MacOsObserver {
         thumb
     }
 }
+
+/// 真实 Windows 混合感知观测器（UI Automation + GDI 截屏 + SoM）。
+#[cfg(target_os = "windows")]
+#[derive(Debug, Default)]
+pub struct WindowsObserver;
+
+#[cfg(target_os = "windows")]
+impl WindowsObserver {
+    /// 供 `snapshot` 子命令复用：执行单次观测，同时可选返回原图与 SoM JPEG。
+    pub fn observe_full(
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        need_image: bool,
+    ) -> Result<Observation, HarkError> {
+        Self::observe_with_image_flags(app_filter, fullscreen, max_depth, need_image, need_image)
+    }
+
+    fn observe_with_image_flags(
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        need_raw_jpeg: bool,
+        need_som_jpeg: bool,
+    ) -> Result<Observation, HarkError> {
+        state::ensure_dpi_aware();
+        let target_win = if fullscreen {
+            None
+        } else {
+            state::find_target_window(app_filter)
+        };
+        let region = target_win
+            .as_ref()
+            .map(|w| w.bounds)
+            .unwrap_or_else(state::main_screen_rect);
+        let target_wid = target_win.as_ref().map(|w| w.id);
+        let need_capture = (need_raw_jpeg || need_som_jpeg) && state::check_screen_recording();
+
+        let (elements, raw_img_opt) = std::thread::scope(|s| {
+            let cap_handle = if need_capture {
+                Some(s.spawn(move || screen::capture_window_or_screen(target_wid).ok()))
+            } else {
+                None
+            };
+            let elems = ax::extract_elements_for_window(target_wid, &region, max_depth);
+            let img = cap_handle.and_then(|h| h.join().ok().flatten());
+            (elems, img)
+        });
+
+        let mut image_jpeg = None;
+        let mut som_jpeg = None;
+        let mut diff_thumb = None;
+        let mut image_width = None;
+        let mut image_height = None;
+
+        if let Some(raw_img) = raw_img_opt {
+            let meaningful_ax = screen::count_meaningful_ax_elements(&elements);
+            let (max_edge, quality) = screen::select_image_profile(meaningful_ax);
+            let resized = screen::resize_to_max_edge(&raw_img, max_edge);
+            image_width = Some(resized.width());
+            image_height = Some(resized.height());
+            diff_thumb = Some(screen::make_diff_thumb(&resized));
+            if need_raw_jpeg {
+                image_jpeg = screen::encode_jpeg(&resized, quality).ok();
+            }
+            if need_som_jpeg {
+                let som_img = screen::draw_som_overlay_ex(&resized, &elements, false);
+                som_jpeg = screen::encode_jpeg(&som_img, quality).ok();
+            }
+        }
+
+        Ok(Observation {
+            timestamp: Utc::now().to_rfc3339(),
+            app_name: target_win.as_ref().map(|w| w.owner_name.clone()),
+            window_title: target_win.as_ref().map(|w| w.title.clone()),
+            window_id: target_wid,
+            region,
+            is_fullscreen: fullscreen || target_win.is_none(),
+            elements,
+            image_width,
+            image_height,
+            image_jpeg,
+            som_jpeg,
+            diff_thumb,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Observer for WindowsObserver {
+    fn preflight(&self, idle_threshold: f64) -> Result<(), HarkError> {
+        let sess = state::session_state();
+        if sess.screen_locked || !sess.on_console {
+            return Err(HarkError::ScreenLocked(format!(
+                "locked={}, on_console={}",
+                sess.screen_locked, sess.on_console
+            )));
+        }
+        if idle_threshold > 0.0 {
+            let idle = state::idle_seconds();
+            if idle < idle_threshold {
+                return Err(HarkError::UserActive {
+                    idle,
+                    threshold: idle_threshold,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn observe(
+        &self,
+        app_filter: Option<&str>,
+        fullscreen: bool,
+        max_depth: usize,
+        need_image: bool,
+    ) -> Result<Observation, HarkError> {
+        Self::observe_with_image_flags(app_filter, fullscreen, max_depth, false, need_image)
+    }
+
+    fn assert_window(&self, app_filter: Option<&str>, contains: &str) -> Result<(), HarkError> {
+        ax::assert_window_title(app_filter, contains).map(|_| ())
+    }
+
+    fn has_target_window(&self, app_filter: &str) -> bool {
+        state::is_target_window_frontmost(app_filter)
+    }
+
+    fn visible_windows_summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in state::list_windows(true) {
+            let entry = if w.title.is_empty() {
+                format!("[{}]", w.owner_name)
+            } else {
+                format!("[{} | {}]", w.owner_name, w.title)
+            };
+            if !out.contains(&entry) {
+                out.push(entry);
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn capture_thumb(&self, app_filter: Option<&str>, fullscreen: bool) -> Option<Vec<u8>> {
+        let wid = if fullscreen {
+            None
+        } else {
+            state::find_target_window(app_filter).map(|w| w.id)
+        };
+        screen::capture_window_or_screen(wid)
+            .ok()
+            .map(|img| screen::make_diff_thumb(&img))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type DefaultObserver = MacOsObserver;
+#[cfg(target_os = "windows")]
+pub type DefaultObserver = WindowsObserver;
 
 /// 构造无截图的空白观测对象（供 `exec --dry-run` 等零权限场景使用）。
 pub fn empty_observation() -> Observation {
@@ -1316,7 +1483,7 @@ mod tests {
     #[tokio::test]
     async fn test_cross_step_clipboard_memory_and_focus_window() {
         use std::sync::Mutex;
-        use crate::macos::clipboard::{ClipboardKind, ClipboardSnapshot};
+        use crate::platform::clipboard::{ClipboardKind, ClipboardSnapshot};
         use crate::provider::{BoxFuture, ModelProvider};
 
         struct MultiWinObs;
@@ -1360,12 +1527,12 @@ mod tests {
                 &self,
                 app: &str,
                 title_contains: Option<&str>,
-            ) -> Result<crate::macos::ax::FocusWindowOutcome, HarkError> {
+            ) -> Result<crate::platform::ax::FocusWindowOutcome, HarkError> {
                 self.focused
                     .lock()
                     .unwrap()
                     .push((app.to_string(), title_contains.map(String::from)));
-                Ok(crate::macos::ax::FocusWindowOutcome {
+                Ok(crate::platform::ax::FocusWindowOutcome {
                     matched: true,
                     message: format!("已置顶窗口 [{app} | {}]", title_contains.unwrap_or("")),
                 })

@@ -1,19 +1,31 @@
 //! CGEvent 拟人化鼠键执行、中文剪贴板备份/粘贴/恢复与物理中断检测。
 
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::ptr;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use rand::Rng;
 
 use crate::macos::ax::FocusWindowOutcome;
-use crate::macos::clipboard::{self, ClipboardSnapshot, RecentFile};
+use crate::macos::clipboard::{ClipboardSnapshot, RecentFile};
+#[cfg(target_os = "macos")]
+use crate::macos::clipboard;
+#[cfg(target_os = "macos")]
 use crate::macos::human;
+#[cfg(target_os = "macos")]
 use crate::macos::sys::{
     self, CfRef, CFTypeRef, CGEventCreateKeyboardEvent, CGEventCreateMouseEvent,
     CGEventCreateScrollWheelEvent2, CGEventFlags, CGEventKeyboardSetUnicodeString, CGEventPost,
@@ -30,6 +42,7 @@ use crate::types::{HarkError, MouseButton};
 /// 物理鼠标接管检测阈值（像素）。
 pub const TAKEOVER_THRESHOLD_PX: f64 = 25.0;
 /// macOS Escape 虚拟键码。
+#[cfg(target_os = "macos")]
 const KEY_ESCAPE: CGKeyCode = 53;
 
 /// 输入控制抽象，方便 `executor` 注入 Mock 进行无副作用单元测试。
@@ -92,11 +105,13 @@ pub trait InputController: Send + Sync {
 }
 
 /// 真实 macOS CGEvent 输入控制器。
+#[cfg(target_os = "macos")]
 #[derive(Debug, Default, Clone)]
 pub struct MacOsInput {
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(target_os = "macos")]
 impl MacOsInput {
     pub fn with_cancel_flag(flag: Arc<AtomicBool>) -> Self {
         Self {
@@ -341,6 +356,16 @@ pub fn app_name_aliases(name: &str) -> &'static [&'static str] {
         "tencentmeeting" => &["腾讯会议"],
         "wps" => &["wpsoffice"],
         "wpsoffice" => &["WPS"],
+        "calc" => &["Calculator", "计算器"],
+        "记事本" => &["notepad", "Notepad"],
+        "notepad" => &["记事本"],
+        "文件资源管理器" | "资源管理器" => &["explorer"],
+        "explorer" => &["文件资源管理器", "Finder"],
+        "edge" => &["msedge", "Microsoft Edge"],
+        "msedge" => &["Microsoft Edge", "edge"],
+        "powershell" => &["WindowsTerminal", "powershell"],
+        "cmd" => &["WindowsTerminal", "cmd"],
+        "windowsterminal" => &["WindowsTerminal", "powershell", "cmd"],
         _ => &[],
     }
 }
@@ -376,6 +401,7 @@ pub fn ordered_app_launch_names(name: &str) -> Vec<String> {
     out
 }
 
+#[cfg(target_os = "macos")]
 impl InputController for MacOsInput {
     fn open_app(&self, name: &str) -> Result<(), HarkError> {
         let candidates = ordered_app_launch_names(name);
@@ -755,6 +781,7 @@ impl InputController for MacOsInput {
 }
 
 /// 常见按键名 → macOS 虚拟键码映射。
+#[cfg(target_os = "macos")]
 pub fn key_name_to_code(name: &str) -> Option<CGKeyCode> {
     let code = match name.to_ascii_lowercase().as_str() {
         "a" => 0,
@@ -841,6 +868,7 @@ pub fn key_name_to_code(name: &str) -> Option<CGKeyCode> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_key_name_to_code_mappings() {
         assert_eq!(key_name_to_code("v"), Some(9));

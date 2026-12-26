@@ -2,8 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(target_os = "macos")]
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +108,7 @@ pub fn parse_clipboard_jxa_output(raw: &str) -> Result<ClipboardSnapshot, HarkEr
     Ok(snap)
 }
 
+#[cfg(target_os = "macos")]
 fn new_osascript_jxa(script: &str) -> Command {
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-l")
@@ -118,6 +122,7 @@ fn new_osascript_jxa(script: &str) -> Command {
 }
 
 /// 轻量读取 macOS 剪贴板 `changeCount`（失败返回 `None`）。
+#[cfg(target_os = "macos")]
 pub fn read_clipboard_change_count() -> Option<i64> {
     let script = r#"ObjC.import("AppKit"); String(Number($.NSPasteboard.generalPasteboard.changeCount));"#;
     let out = new_osascript_jxa(script).output().ok()?;
@@ -131,6 +136,7 @@ pub fn read_clipboard_change_count() -> Option<i64> {
 }
 
 /// 检测剪贴板当前是否包含文件或图片等非纯文本内容（用于保护 `type_text` 的 `ClipboardGuard`）。
+#[cfg(target_os = "macos")]
 pub fn clipboard_has_non_text() -> bool {
     let script = r#"
 ObjC.import("AppKit");
@@ -152,7 +158,7 @@ fn set_unix_mode(path: &Path, mode: u32) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
-#[cfg(not(unix))]
+#[cfg(all(target_os = "macos", not(unix)))]
 fn set_unix_mode(_path: &Path, _mode: u32) {}
 
 /// 清理 `save_dir` 中超过 `max_files` 个或早于 `max_age_secs` 的旧 `clip-*.png` 文件。
@@ -197,6 +203,7 @@ pub fn prune_old_clips(save_dir: &Path, max_files: usize, max_age_secs: u64) {
 
 /// 只读检查系统剪贴板快照（绝不修改剪贴板内容）。
 /// 优先级：Files (`public.file-url`) > Image (`public.png` / `public.tiff`) > Text (`public.utf8-plain-text`) > Empty。
+#[cfg(target_os = "macos")]
 pub fn inspect_clipboard(save_dir: &Path) -> Result<ClipboardSnapshot, HarkError> {
     fs::create_dir_all(save_dir)
         .map_err(|e| HarkError::System(format!("创建剪贴板缓存目录失败: {e}")))?;
@@ -504,6 +511,7 @@ pub fn find_recent_files_in_dirs_with_denied(
 
 /// 将本地图片文件写入系统剪贴板（同时声明 `public.png` 与 `public.tiff` 以确保 CLI/桌面应用稳定识别为图片），
 /// 返回写入后的最新 `changeCount`。
+#[cfg(target_os = "macos")]
 pub fn write_clipboard_image(path: &Path) -> Result<i64, HarkError> {
     if !path.is_file() {
         return Err(HarkError::InvalidInput(format!(
@@ -593,6 +601,7 @@ String(Number(pb.changeCount));
 /// 将一组本地文件写入系统剪贴板（以 `NSURL` 文件对象形式写入 `NSPasteboard`），
 /// 供微信/钉钉/飞书等应用直接 `Cmd+V` 一键回发 Excel / Word / PDF 等附件。
 /// 通过环境变量传入 JSON 编码路径数组，避免特殊字符/括号/中文转义风险。
+#[cfg(target_os = "macos")]
 pub fn write_clipboard_files(paths: &[PathBuf]) -> Result<i64, HarkError> {
     if paths.is_empty() {
         return Err(HarkError::InvalidInput(
@@ -672,6 +681,7 @@ pub fn find_recent_files_in_dirs(
     find_recent_files_in_dirs_with_denied(dirs, minutes, query, limit).0
 }
 
+#[cfg(target_os = "macos")]
 fn collect_default_recent_dirs() -> Vec<PathBuf> {
     use std::collections::HashSet;
 
@@ -724,6 +734,7 @@ fn collect_default_recent_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(target_os = "macos")]
 fn collect_wechat_file_dirs(
     dir: &Path,
     depth: usize,
@@ -759,6 +770,7 @@ fn collect_wechat_file_dirs(
 }
 
 /// 扫描常见本机下载与聊天软件接收目录中的近期文件，并报告因 macOS TCC 权限受限被拒绝的目录。
+#[cfg(target_os = "macos")]
 pub fn find_recent_files_with_denied(
     minutes: u64,
     query: Option<&str>,
@@ -769,6 +781,7 @@ pub fn find_recent_files_with_denied(
 }
 
 /// 扫描常见本机下载与聊天软件接收目录中的近期文件。
+#[cfg(target_os = "macos")]
 pub fn find_recent_files(minutes: u64, query: Option<&str>, limit: usize) -> Vec<RecentFile> {
     find_recent_files_with_denied(minutes, query, limit).0
 }
@@ -916,6 +929,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_write_clipboard_image_missing_file_returns_error() {
         let missing = std::env::temp_dir().join("harkdive-definitely-missing-clip-12345.png");
@@ -924,6 +938,7 @@ mod tests {
         assert!(err.to_string().contains("不存在"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_write_clipboard_files_validates_empty_and_missing() {
         let empty_err = write_clipboard_files(&[]).expect_err("空数组应返回 InvalidInput");

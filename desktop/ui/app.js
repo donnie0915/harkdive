@@ -550,7 +550,7 @@
     try {
       const report = await invoke("list_running_apps");
       const apps = Array.isArray(report && report.apps) ? report.apps : [];
-      runningAppsList.innerHTML = "";
+      runningAppsList.replaceChildren();
       for (const name of apps) {
         if (!name) continue;
         const opt = document.createElement("option");
@@ -1185,6 +1185,18 @@
     loadRunningApps();
     pollStatus();
   });
+
+  // 跨平台快捷键提示（macOS: ⌘⇧H / ⌘V；Windows/Linux: Ctrl+Shift+H / Ctrl+V）
+  const isWindows = /Win/i.test(navigator.platform || navigator.userAgent || "");
+  const isMac = /Mac/i.test(navigator.platform || navigator.userAgent || "");
+  if (isWindows || !isMac) {
+    const hotkeyEl = document.querySelector(".hotkey-hint");
+    if (hotkeyEl) hotkeyEl.textContent = "Ctrl+Shift+H";
+    if (taskInput) {
+      taskInput.placeholder =
+        "输入任务，支持拖拽文件或 Ctrl+V 粘贴截图/文件…（Enter 发送，↑↓ 历史）";
+    }
+  }
 
   // 初始化
   applyModeButtons();

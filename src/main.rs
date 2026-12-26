@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
 
 use harkdive::agent::executor::{default_window_checker, execute_batch, BatchOutcome, ExecOptions};
-use harkdive::agent::loop_runner::{empty_observation, run_loop, LoopConfig, MacOsObserver};
+use harkdive::agent::loop_runner::{empty_observation, run_loop, DefaultObserver, LoopConfig};
 use harkdive::config::{
     init_default_config, load_config, redact_secrets, resolve_config_path, ProviderKind,
 };
@@ -19,9 +19,9 @@ use harkdive::daemon::{
     probe_socket_alive, resolve_socket_path, run_server, try_send_request, DaemonClientError,
     DaemonResponse, DAEMON_UNAVAILABLE_EXIT,
 };
-use harkdive::macos::ax;
-use harkdive::macos::input::MacOsInput;
-use harkdive::macos::state;
+use harkdive::platform::ax;
+use harkdive::platform::state;
+use harkdive::platform::PlatformInput;
 use harkdive::mcp;
 use harkdive::models_catalog::{
     build_models_catalog_live, format_models_catalog_human, probe_claude_cli_authenticated,
@@ -42,7 +42,7 @@ use harkdive::types::{
 #[command(
     name = "harkdive",
     version,
-    about = "轻量、高速、拟人化的 macOS 全桌面 Computer Use Agent CLI"
+    about = "轻量、高速、拟人化的 macOS / Windows 全桌面 Computer Use Agent CLI"
 )]
 struct Cli {
     /// 覆盖配置文件路径（也可通过环境变量 HARKDIVE_CONFIG 指定）
@@ -211,11 +211,11 @@ enum DaemonAction {
     Status,
     /// 立即向运行中的任务发送急停取消信号
     Cancel,
-    /// 通过 launchctl 启动常驻守护服务
+    /// 启动常驻守护服务
     Start,
-    /// 通过 launchctl 停止常驻守护服务
+    /// 停止常驻守护服务
     Stop,
-    /// 通过 launchctl 重启常驻守护服务
+    /// 重启常驻守护服务
     Restart,
     /// 查看守护服务最近日志
     Logs {
@@ -300,6 +300,7 @@ fn summarize_task(cmd: &Commands) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn current_uid_string() -> Result<String, HarkError> {
     let out = std::process::Command::new("/usr/bin/id")
         .arg("-u")
@@ -312,10 +313,96 @@ fn current_uid_string() -> Result<String, HarkError> {
     Ok(uid)
 }
 
+#[cfg(unix)]
 fn daemon_plist_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home)
-        .join("Library/LaunchAgents/com.harkdive.daemon.plist")
+    PathBuf::from(home).join("Library/LaunchAgents/com.harkdive.daemon.plist")
+}
+
+fn daemon_log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                return PathBuf::from(local).join("harkdive").join("logs");
+            }
+        }
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".harkdive").join("logs")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home).join("Library/Logs")
+    }
+}
+
+#[cfg(windows)]
+async fn start_windows_daemon(sock_path: &Path) -> Result<u32, HarkError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| HarkError::System(format!("获取当前可执行文件路径失败: {e}")))?;
+    let log_dir = daemon_log_dir();
+    let _ = fs::create_dir_all(&log_dir);
+    let stdout_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("harkdive-daemon.stdout.log"))
+        .ok();
+    let stderr_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("harkdive-daemon.stderr.log"))
+        .ok();
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["serve", "--socket"])
+        .arg(sock_path)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    if let Some(f) = stdout_file {
+        cmd.stdout(std::process::Stdio::from(f));
+    } else {
+        cmd.stdout(std::process::Stdio::null());
+    }
+    if let Some(f) = stderr_file {
+        cmd.stderr(std::process::Stdio::from(f));
+    } else {
+        cmd.stderr(std::process::Stdio::null());
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| HarkError::System(format!("后台启动 harkdive serve 失败: {e}")))?;
+    let pid = child.id();
+
+    for _ in 0..40 {
+        if probe_socket_alive(sock_path).await {
+            return Ok(pid);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(HarkError::System(
+        "启动 harkdive serve 后 2s 内未检测到监听端口".to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn stop_windows_daemon(sock_path: &Path) -> Result<Option<u32>, HarkError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ep = harkdive::daemon::read_daemon_endpoint(sock_path);
+    let pid_opt = ep.map(|e| e.pid);
+    if let Some(pid) = pid_opt {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = fs::remove_file(sock_path);
+    Ok(pid_opt)
 }
 
 fn read_tail_lines(path: &Path, count: usize) -> String {
@@ -327,6 +414,7 @@ fn read_tail_lines(path: &Path, count: usize) -> String {
     all[start..].join("\n")
 }
 
+#[cfg(unix)]
 const DAEMON_LABEL: &str = "com.harkdive.daemon";
 
 async fn handle_daemon_action(
@@ -450,135 +538,208 @@ async fn handle_daemon_action(
         }
 
         DaemonAction::Start => {
-            let plist = daemon_plist_path();
-            if !plist.is_file() {
-                return (
-                    format_error(
-                        json,
-                        ExitCode::Error,
-                        &format!("未找到 launchd 配置: {}", plist.display()),
-                    ),
-                    String::new(),
-                    ExitCode::Error,
-                );
-            }
-            let uid = match current_uid_string() {
-                Ok(u) => u,
-                Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
-            };
-            let domain = format!("gui/{uid}");
-            let target = format!("{domain}/{DAEMON_LABEL}");
-            let boot = std::process::Command::new("/bin/launchctl")
-                .args(["bootstrap", &domain, &plist.to_string_lossy()])
-                .output();
-            let ok = match boot {
-                Ok(o) if o.status.success() => true,
-                _ => std::process::Command::new("/bin/launchctl")
-                    .args(["kickstart", &target])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false),
-            };
-            if ok {
-                let text = if json {
-                    serde_json::to_string_pretty(&serde_json::json!({"status": "started", "target": target})).unwrap() + "\n"
-                } else {
-                    format!("已启动守护服务: {target}\n")
-                };
-                (text, String::new(), ExitCode::Ok)
-            } else {
-                (
-                    format_error(json, ExitCode::Error, &format!("启动 {target} 失败")),
-                    String::new(),
-                    ExitCode::Error,
-                )
-            }
-        }
-
-        DaemonAction::Stop => {
-            let uid = match current_uid_string() {
-                Ok(u) => u,
-                Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
-            };
-            let target = format!("gui/{uid}/{DAEMON_LABEL}");
-            match std::process::Command::new("/bin/launchctl")
-                .args(["bootout", &target])
-                .output()
+            #[cfg(windows)]
             {
-                Ok(o) if o.status.success() => {
+                if probe_socket_alive(&sock_path).await {
                     let text = if json {
-                        serde_json::to_string_pretty(&serde_json::json!({"status": "stopped", "target": target})).unwrap() + "\n"
+                        serde_json::to_string_pretty(&serde_json::json!({"status": "already_running"})).unwrap() + "\n"
                     } else {
-                        format!("已停止守护服务: {target}\n")
+                        "守护服务已在运行中\n".to_string()
+                    };
+                    return (text, String::new(), ExitCode::Ok);
+                }
+                match start_windows_daemon(&sock_path).await {
+                    Ok(pid) => {
+                        let text = if json {
+                            serde_json::to_string_pretty(&serde_json::json!({"status": "started", "pid": pid})).unwrap() + "\n"
+                        } else {
+                            format!("已启动守护服务 (pid={pid})\n")
+                        };
+                        (text, String::new(), ExitCode::Ok)
+                    }
+                    Err(e) => (
+                        format_error(json, ExitCode::Error, &e.to_string()),
+                        String::new(),
+                        ExitCode::Error,
+                    ),
+                }
+            }
+            #[cfg(unix)]
+            {
+                let plist = daemon_plist_path();
+                if !plist.is_file() {
+                    return (
+                        format_error(
+                            json,
+                            ExitCode::Error,
+                            &format!("未找到 launchd 配置: {}", plist.display()),
+                        ),
+                        String::new(),
+                        ExitCode::Error,
+                    );
+                }
+                let uid = match current_uid_string() {
+                    Ok(u) => u,
+                    Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
+                };
+                let domain = format!("gui/{uid}");
+                let target = format!("{domain}/{DAEMON_LABEL}");
+                let boot = std::process::Command::new("/bin/launchctl")
+                    .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                    .output();
+                let ok = match boot {
+                    Ok(o) if o.status.success() => true,
+                    _ => std::process::Command::new("/bin/launchctl")
+                        .args(["kickstart", &target])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false),
+                };
+                if ok {
+                    let text = if json {
+                        serde_json::to_string_pretty(&serde_json::json!({"status": "started", "target": target})).unwrap() + "\n"
+                    } else {
+                        format!("已启动守护服务: {target}\n")
                     };
                     (text, String::new(), ExitCode::Ok)
-                }
-                Ok(o) => {
-                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                } else {
                     (
-                        format_error(json, ExitCode::Error, &format!("停止 {target} 失败: {err}")),
+                        format_error(json, ExitCode::Error, &format!("启动 {target} 失败")),
                         String::new(),
                         ExitCode::Error,
                     )
                 }
-                Err(e) => (
-                    format_error(json, ExitCode::Error, &format!("执行 launchctl 失败: {e}")),
-                    String::new(),
-                    ExitCode::Error,
-                ),
+            }
+        }
+
+        DaemonAction::Stop => {
+            #[cfg(windows)]
+            {
+                match stop_windows_daemon(&sock_path) {
+                    Ok(pid_opt) => {
+                        let text = if json {
+                            serde_json::to_string_pretty(&serde_json::json!({"status": "stopped", "pid": pid_opt})).unwrap() + "\n"
+                        } else {
+                            format!("已停止守护服务 (pid={:?})\n", pid_opt)
+                        };
+                        (text, String::new(), ExitCode::Ok)
+                    }
+                    Err(e) => (
+                        format_error(json, ExitCode::Error, &e.to_string()),
+                        String::new(),
+                        ExitCode::Error,
+                    ),
+                }
+            }
+            #[cfg(unix)]
+            {
+                let uid = match current_uid_string() {
+                    Ok(u) => u,
+                    Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
+                };
+                let target = format!("gui/{uid}/{DAEMON_LABEL}");
+                match std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", &target])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {
+                        let text = if json {
+                            serde_json::to_string_pretty(&serde_json::json!({"status": "stopped", "target": target})).unwrap() + "\n"
+                        } else {
+                            format!("已停止守护服务: {target}\n")
+                        };
+                        (text, String::new(), ExitCode::Ok)
+                    }
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        (
+                            format_error(json, ExitCode::Error, &format!("停止 {target} 失败: {err}")),
+                            String::new(),
+                            ExitCode::Error,
+                        )
+                    }
+                    Err(e) => (
+                        format_error(json, ExitCode::Error, &format!("执行 launchctl 失败: {e}")),
+                        String::new(),
+                        ExitCode::Error,
+                    ),
+                }
             }
         }
 
         DaemonAction::Restart => {
-            let plist = daemon_plist_path();
-            if !plist.is_file() {
-                return (
-                    format_error(
-                        json,
+            #[cfg(windows)]
+            {
+                let _ = stop_windows_daemon(&sock_path);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                match start_windows_daemon(&sock_path).await {
+                    Ok(pid) => {
+                        let text = if json {
+                            serde_json::to_string_pretty(&serde_json::json!({"status": "restarted", "pid": pid})).unwrap() + "\n"
+                        } else {
+                            format!("已重启守护服务 (pid={pid})\n")
+                        };
+                        (text, String::new(), ExitCode::Ok)
+                    }
+                    Err(e) => (
+                        format_error(json, ExitCode::Error, &e.to_string()),
+                        String::new(),
                         ExitCode::Error,
-                        &format!("未找到 launchd 配置: {}", plist.display()),
                     ),
-                    String::new(),
-                    ExitCode::Error,
-                );
+                }
             }
-            let uid = match current_uid_string() {
-                Ok(u) => u,
-                Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
-            };
-            let domain = format!("gui/{uid}");
-            let target = format!("{domain}/{DAEMON_LABEL}");
-            let kick = std::process::Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", &target])
-                .output();
-            let ok = match kick {
-                Ok(o) if o.status.success() => true,
-                _ => std::process::Command::new("/bin/launchctl")
-                    .args(["bootstrap", &domain, &plist.to_string_lossy()])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false),
-            };
-            if ok {
-                let text = if json {
-                    serde_json::to_string_pretty(&serde_json::json!({"status": "restarted", "target": target})).unwrap() + "\n"
-                } else {
-                    format!("已重启守护服务: {target}\n")
+            #[cfg(unix)]
+            {
+                let plist = daemon_plist_path();
+                if !plist.is_file() {
+                    return (
+                        format_error(
+                            json,
+                            ExitCode::Error,
+                            &format!("未找到 launchd 配置: {}", plist.display()),
+                        ),
+                        String::new(),
+                        ExitCode::Error,
+                    );
+                }
+                let uid = match current_uid_string() {
+                    Ok(u) => u,
+                    Err(e) => return (format_error(json, ExitCode::Error, &e.to_string()), String::new(), ExitCode::Error),
                 };
-                (text, String::new(), ExitCode::Ok)
-            } else {
-                (
-                    format_error(json, ExitCode::Error, &format!("重启 {target} 失败")),
-                    String::new(),
-                    ExitCode::Error,
-                )
+                let domain = format!("gui/{uid}");
+                let target = format!("{domain}/{DAEMON_LABEL}");
+                let kick = std::process::Command::new("/bin/launchctl")
+                    .args(["kickstart", "-k", &target])
+                    .output();
+                let ok = match kick {
+                    Ok(o) if o.status.success() => true,
+                    _ => std::process::Command::new("/bin/launchctl")
+                        .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false),
+                };
+                if ok {
+                    let text = if json {
+                        serde_json::to_string_pretty(&serde_json::json!({"status": "restarted", "target": target})).unwrap() + "\n"
+                    } else {
+                        format!("已重启守护服务: {target}\n")
+                    };
+                    (text, String::new(), ExitCode::Ok)
+                } else {
+                    (
+                        format_error(json, ExitCode::Error, &format!("重启 {target} 失败")),
+                        String::new(),
+                        ExitCode::Error,
+                    )
+                }
             }
         }
 
         DaemonAction::Logs { lines } => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            let stderr_path = PathBuf::from(&home).join("Library/Logs/harkdive-daemon.stderr.log");
-            let stdout_path = PathBuf::from(&home).join("Library/Logs/harkdive-daemon.stdout.log");
+            let log_dir = daemon_log_dir();
+            let stderr_path = log_dir.join("harkdive-daemon.stderr.log");
+            let stdout_path = log_dir.join("harkdive-daemon.stdout.log");
             let stderr_tail = read_tail_lines(&stderr_path, lines);
             let stdout_tail = read_tail_lines(&stdout_path, lines);
             let text = if json {
@@ -810,7 +971,7 @@ async fn build_doctor_report(
 
     let ready = missing.is_empty();
     Ok(DoctorReport {
-        os_version: state::macos_version(),
+        os_version: state::os_version(),
         ax_trusted,
         screen_recording,
         screen_locked: sess.screen_locked,
@@ -1027,7 +1188,7 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             max_depth,
         } => {
             let need_img = save_image.is_some() || som.is_some();
-            match MacOsObserver::observe_full(app.as_deref(), screen, max_depth, need_img) {
+            match DefaultObserver::observe_full(app.as_deref(), screen, max_depth, need_img) {
                 Ok(obs) => {
                     if let Some(ref p) = save_image {
                         if let Some(ref bytes) = obs.image_jpeg {
@@ -1113,7 +1274,7 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             };
 
             if !dry_run {
-                let observer = MacOsObserver;
+                let observer = DefaultObserver::default();
                 if let Err(err) = observer.preflight_check(idle.unwrap_or(cfg.idle_threshold_secs)) {
                     let code = err.exit_code();
                     return (
@@ -1127,12 +1288,12 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             let obs = if dry_run {
                 empty_observation()
             } else {
-                MacOsObserver::observe_full(app.as_deref(), false, 8, false)
+                DefaultObserver::observe_full(app.as_deref(), false, 8, false)
                     .unwrap_or_else(|_| empty_observation())
             };
 
             let mut logs = Vec::new();
-            let input = MacOsInput {
+            let input = PlatformInput {
                 cancel_flag: runtime.cancel_flag.clone(),
             };
             let opts = ExecOptions {
@@ -1552,8 +1713,8 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                 cancel_flag: runtime.cancel_flag.clone(),
                 on_step,
             };
-            let observer = MacOsObserver;
-            let input = MacOsInput {
+            let observer = DefaultObserver::default();
+            let input = PlatformInput {
                 cancel_flag: runtime.cancel_flag.clone(),
             };
             let res = run_loop(&loop_cfg, &router, &observer, &input).await;
@@ -1699,6 +1860,9 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(target_os = "windows")]
+    harkdive::windows::state::ensure_dpi_aware();
+
     // 若显式指定 --client-only，剥离该标志后将原始参数直接转发至本地 daemon
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--client-only") {
@@ -1807,12 +1971,10 @@ async fn main() {
             socket_path: Some(sock_path.clone()),
         };
 
-        if let Ok(home) = std::env::var("HOME") {
-            let log_dir = PathBuf::from(home).join("Library/Logs");
-            const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
-            maybe_rotate_log_file(&log_dir.join("harkdive-daemon.stderr.log"), MAX_DAEMON_LOG_BYTES);
-            maybe_rotate_log_file(&log_dir.join("harkdive-daemon.stdout.log"), MAX_DAEMON_LOG_BYTES);
-        }
+        let log_dir = daemon_log_dir();
+        const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
+        maybe_rotate_log_file(&log_dir.join("harkdive-daemon.stderr.log"), MAX_DAEMON_LOG_BYTES);
+        maybe_rotate_log_file(&log_dir.join("harkdive-daemon.stdout.log"), MAX_DAEMON_LOG_BYTES);
         eprintln!(
             "[{}] HarkDive daemon 正在监听: {}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
@@ -1907,7 +2069,7 @@ trait PreflightExt {
     fn preflight_check(&self, idle_threshold: f64) -> Result<(), HarkError>;
 }
 
-impl PreflightExt for MacOsObserver {
+impl PreflightExt for DefaultObserver {
     fn preflight_check(&self, idle_threshold: f64) -> Result<(), HarkError> {
         use harkdive::agent::loop_runner::Observer;
         self.preflight(idle_threshold)

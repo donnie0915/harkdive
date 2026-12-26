@@ -117,26 +117,52 @@ impl LocalCliProvider {
     }
 }
 
-/// 在 `PATH` 及常见用户目录（`~/.local/bin`, `/opt/homebrew/bin`）下探测可执行文件。
+/// 在 `PATH` 及常见用户目录下探测可执行文件（Windows 自动兼容 `.exe`/`.cmd`/`.bat`）。
 pub fn find_cli_in_path(bin: &str) -> Option<PathBuf> {
+    fn check_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
+        let exact = dir.join(bin);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{bin}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(found) = check_dir(&dir, bin) {
+                return Some(found);
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin").join(bin);
-        if local_bin.is_file() {
-            return Some(local_bin);
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let local_bin = PathBuf::from(&home).join(".local").join("bin");
+        if let Some(found) = check_dir(&local_bin, bin) {
+            return Some(found);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let npm_bin = PathBuf::from(&home)
+                .join("AppData")
+                .join("Roaming")
+                .join("npm");
+            if let Some(found) = check_dir(&npm_bin, bin) {
+                return Some(found);
+            }
         }
     }
+    #[cfg(not(target_os = "windows"))]
     for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let candidate = Path::new(extra).join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(found) = check_dir(Path::new(extra), bin) {
+            return Some(found);
         }
     }
     None
@@ -454,6 +480,8 @@ pub fn parse_macos_scutil_proxy(stdout: &str) -> Vec<(String, String)> {
 
 /// 若当前环境（如 `launchd` 守护服务）未显式设置代理环境变量，自动读取 macOS 系统代理并注入到子进程。
 pub fn apply_system_proxy_envs(cmd: &mut Command) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = cmd;
     let has_explicit = [
         "HTTPS_PROXY",
         "https_proxy",
@@ -464,12 +492,11 @@ pub fn apply_system_proxy_envs(cmd: &mut Command) {
     ]
     .iter()
     .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
-    if has_explicit {
-        return;
-    }
-
     #[cfg(target_os = "macos")]
     {
+        if has_explicit {
+            return;
+        }
         if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
             .arg("--proxy")
             .output()
@@ -482,6 +509,8 @@ pub fn apply_system_proxy_envs(cmd: &mut Command) {
             }
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = has_explicit;
 }
 
 /// 纯函数：解析 `codex` 输出（优先 `-o` 文件内容，回退 stdout）。

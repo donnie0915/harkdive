@@ -1,7 +1,9 @@
 //! 截屏（/usr/sbin/screencapture）、缩放压缩、纯像素 SoM 标注框绘制与 MAD 帧差检测。
 
 use std::io::Cursor;
+#[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -40,6 +42,7 @@ pub fn select_image_profile(element_count: usize) -> (u32, u8) {
 
 /// 调起 macOS 原生 `/usr/sbin/screencapture -x` 捕获全屏或单窗口截图。
 /// 捕获单窗口时附加 `-o` 排除窗口阴影，确保图像像素边界与 `CGWindowBounds` 严格一致。
+#[cfg(target_os = "macos")]
 pub fn capture_to_file(window_id: Option<u32>, out_path: &Path) -> Result<(), HarkError> {
     let mut cmd = Command::new("/usr/sbin/screencapture");
     cmd.arg("-x"); // 静音无快门声
@@ -72,6 +75,7 @@ pub fn format_screencapture_rect_arg(rect: &Rect) -> String {
 }
 
 /// 调起 `/usr/sbin/screencapture -x -R <x>,<y>,<w>,<h>` 捕获指定联合区域（用于包含右键菜单/弹出层）。
+#[cfg(target_os = "macos")]
 pub fn capture_rect_to_file(rect: &Rect, out_path: &Path) -> Result<(), HarkError> {
     let rect_arg = format_screencapture_rect_arg(rect);
     let output = Command::new("/usr/sbin/screencapture")

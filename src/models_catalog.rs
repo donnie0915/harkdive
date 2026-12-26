@@ -165,7 +165,9 @@ pub fn parse_codex_models_cache(
 }
 
 fn read_codex_models_cache_file() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
     let path = PathBuf::from(home).join(".codex").join("models_cache.json");
     fs::read_to_string(path).ok()
 }

@@ -393,7 +393,8 @@ pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
 }
 
 /// 解析配置文件路径：
-/// `--config` > `HARKDIVE_CONFIG` > `XDG_CONFIG_HOME/harkdive/config.toml` > `~/.config/harkdive/config.toml`。
+/// - Unix/macOS: `--config` > `HARKDIVE_CONFIG` > `XDG_CONFIG_HOME/harkdive/config.toml` > `~/.config/harkdive/config.toml`
+/// - Windows: `--config` > `HARKDIVE_CONFIG` > `%APPDATA%\harkdive\config.toml` > `%USERPROFILE%\.config\harkdive\config.toml`
 pub fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
@@ -401,6 +402,22 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
     if let Ok(val) = std::env::var("HARKDIVE_CONFIG") {
         if !val.trim().is_empty() {
             return PathBuf::from(val);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("harkdive").join("config.toml");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile)
+                    .join(".config")
+                    .join("harkdive")
+                    .join("config.toml");
+            }
         }
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {

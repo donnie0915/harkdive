@@ -1,7 +1,9 @@
 //! 系统状态检查：AX 权限、录屏权限、锁屏状态、空闲秒数、窗口与前台应用查询。
 
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 use crate::macos::sys::{
     self, cf_dict_get_bool, cf_dict_get_i64, cf_dict_get_rect, cf_dict_get_string, CfRef,
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFDictionaryGetTypeID, CFGetTypeID,
@@ -19,16 +21,19 @@ pub struct SessionState {
 }
 
 /// 检查辅助功能（Accessibility）权限。
+#[cfg(target_os = "macos")]
 pub fn check_accessibility() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
 /// 检查屏幕录制（Screen Recording）权限（零弹窗预检）。
+#[cfg(target_os = "macos")]
 pub fn check_screen_recording() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
 /// 检查锁屏状态与是否在控制台会话。
+#[cfg(target_os = "macos")]
 pub fn session_state() -> SessionState {
     let dict = CfRef::new(unsafe { CGSessionCopyCurrentDictionary() });
     let Some(dict) = dict else {
@@ -46,6 +51,7 @@ pub fn session_state() -> SessionState {
 }
 
 /// 返回用户距离上一次键鼠输入事件经过的秒数。
+#[cfg(target_os = "macos")]
 pub fn idle_seconds() -> f64 {
     let secs = unsafe {
         CGEventSourceSecondsSinceLastEventType(
@@ -61,6 +67,7 @@ pub fn idle_seconds() -> f64 {
 }
 
 /// 枚举窗口列表（保持 macOS Z-Order，从前到后）。
+#[cfg(target_os = "macos")]
 pub fn list_windows(on_screen_only: bool) -> Vec<WindowInfo> {
     let opts = if on_screen_only {
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
@@ -143,12 +150,14 @@ pub fn select_primary_window_from_list(windows: &[WindowInfo]) -> Option<WindowI
 }
 
 /// 查找前台最上层可见普通应用窗口。
+#[cfg(target_os = "macos")]
 pub fn frontmost_window() -> Option<WindowInfo> {
     let windows = list_windows(true);
     select_primary_window_from_list(&windows)
 }
 
 /// 按应用名/标题子串查找目标窗口（大小写不敏感，自动兼容常见中英文应用别名）。
+#[cfg(target_os = "macos")]
 pub fn find_target_window(app_filter: Option<&str>) -> Option<WindowInfo> {
     let windows = list_windows(true);
     let Some(filter) = app_filter.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -193,6 +202,7 @@ pub fn find_target_window(app_filter: Option<&str>) -> Option<WindowInfo> {
 
 /// 判断 `app_filter` 对应的目标应用窗口是否已经存在且处于前台最顶层。
 /// 若目标窗口仅在后台被其他应用遮挡，返回 `false`，以便预激活将其置顶聚焦。
+#[cfg(target_os = "macos")]
 pub fn is_target_window_frontmost(app_filter: &str) -> bool {
     let Some(target) = find_target_window(Some(app_filter)) else {
         return false;
@@ -204,6 +214,7 @@ pub fn is_target_window_frontmost(app_filter: &str) -> bool {
 }
 
 /// 获取 macOS 版本字符串（使用 `sw_vers -productVersion`）。
+#[cfg(target_os = "macos")]
 pub fn macos_version() -> String {
     Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
@@ -215,7 +226,14 @@ pub fn macos_version() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// 跨平台系统版本字符串（macOS 委托给 `macos_version`）。
+#[cfg(target_os = "macos")]
+pub fn os_version() -> String {
+    macos_version()
+}
+
 /// 查询指定 PID 在屏可见的弹出层/菜单/对话框窗口（layer `0..=101`，尺寸 `>= 24x24`，按 Z-Order 从前到后）。
+#[cfg(target_os = "macos")]
 pub fn list_same_pid_overlay_windows(pid: i32) -> Vec<WindowInfo> {
     if pid <= 0 {
         return Vec::new();
@@ -330,6 +348,7 @@ pub fn collect_foreground_window_rects(
 }
 
 /// 返回主显示器逻辑尺寸。
+#[cfg(target_os = "macos")]
 pub fn main_screen_rect() -> Rect {
     sys::main_display_bounds()
 }
