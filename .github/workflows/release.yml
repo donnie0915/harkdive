@@ -68,7 +68,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS arm64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -153,26 +153,24 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## HarkDive — Cross-Platform Release (macOS + Windows)
+          ## HarkDive — Desktop AI Assistant (macOS + Windows)
 
           ### Downloads
           - **macOS (Apple Silicon arm64)**: `HarkDive-*-macos-arm64.dmg` or `.zip`
-            - Mount/unzip and run `bash "Install HarkDive.command"` (clears quarantine, installs to `/Applications`, starts the background daemon, and launches `HarkDiveOverlay.app` with `⌘⇧H`).
-            - Grant **Accessibility** and **Screen Recording** permissions to `HarkDive.app`.
+            - Mount or unzip, run `bash "Install HarkDive.command"`, grant **Accessibility** & **Screen Recording** to `HarkDive.app`, and press **`⌘⇧H`**.
           - **Windows (x64)**: `HarkDive-*-windows-x64.zip`
-            - Unzip and run `powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1` (installs to `%LOCALAPPDATA%\Programs\HarkDive`, adds to user `PATH`, initializes config, starts the loopback daemon, and launches `HarkDiveOverlay` with `Ctrl+Shift+H`).
+            - Unzip, run `powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1`, and press **`Ctrl+Shift+H`**.
           - Checksums: `SHA256SUMS.txt`
 
           ---
 
-          ## HarkDive 跨平台发行版（macOS + Windows）
+          ## HarkDive — AI 电脑操作助手（macOS + Windows）
 
           ### 下载与安装
           - **macOS（Apple Silicon arm64）**：`HarkDive-*-macos-arm64.dmg` 或 `.zip`
-            - 挂载或解压后运行 `bash "Install HarkDive.command"`（自动清除下载隔离属性、安装至 `/Applications`、启动后台常驻热服务并呼出 `⌘⇧H` 悬浮指令窗）。
-            - 首次使用请在 **系统设置 → 隐私与安全性** 中为 `HarkDive.app` 开启 **辅助功能** 与 **屏幕录制** 权限。
+            - 打开或解压后运行 `bash "Install HarkDive.command"`，在系统隐私设置中为 `HarkDive.app` 开启**辅助功能**与**屏幕录制**，按 **`⌘⇧H`** 即可呼出使用。
           - **Windows（x64）**：`HarkDive-*-windows-x64.zip`
-            - 解压后运行 `powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1`（自动安装至 `%LOCALAPPDATA%\Programs\HarkDive`、加入用户 `PATH`、初始化配置、启动本地回环热服务并呼出 `Ctrl+Shift+H` 悬浮指令窗）。
+            - 解压后运行 `powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1`，按 **`Ctrl+Shift+H`** 即可呼出使用。
           - 校验文件：`SHA256SUMS.txt`
           EOF
 
