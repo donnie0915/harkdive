@@ -2,60 +2,60 @@ English | [简体中文](./README.zh-CN.md)
 
 # HarkDive
 
-A lightweight, **Skydive-like** desktop AI assistant that **helps you operate your computer** on **macOS and Windows**.
+A lightweight, **Skydive-like** desktop automation tool for **macOS and Windows**.
 
-Inspired by Skydive's floating command bar experience: type what you want in plain language — via the floating input bar, CLI, or MCP — and HarkDive reads the screen, clicks buttons, fills forms, and moves text, images, or files across apps for you.
+Open the floating input bar (or use the CLI / MCP), describe the task you want to perform, and HarkDive reads the screen to click controls, fill forms, and copy text, images, or files across applications.
 
 ## Features
 
-- **Floating Input Bar**: Press `⌘⇧H` (macOS) or `Ctrl+Shift+H` (Windows) anytime to summon a compact input bar, paste screenshots or drag in files, and watch tasks run step by step.
-- **Accurate Screen Understanding**: Combines native UI accessibility controls with visual screenshots so it clicks the right buttons and inputs reliably.
-- **Fast or Human-Like**: Run at full speed for routine tasks, or switch to human-like mouse/typing motion. Move your physical mouse or press `Esc` anytime to stop immediately.
-- **Use Your Existing AI**: Works out of the box with your local logged-in `codex`, `claude`, or `agy` CLI, or connect any OpenAI, Anthropic, or Gemini API key.
-- **Ready for MCP**: Built-in MCP server (`harkdive mcp`) so Claude Code, Codex, or Cursor can inspect and operate desktop apps when needed.
+- **Floating Input Bar**: Press `⌘⇧H` (macOS) or `Ctrl+Shift+H` (Windows) to open the input bar, paste screenshots or drag in files, and view step-by-step progress.
+- **UI + Vision Recognition**: Combines system accessibility controls with screenshots for reliable element targeting.
+- **Fast & Human Modes**: Supports instant execution as well as simulated mouse/keyboard motion. Moving the physical mouse or pressing `Esc` stops execution immediately.
+- **Flexible Model Support**: Automatically detects local `codex`, `claude`, and `agy` CLI sessions, or connects to OpenAI, Anthropic, and Gemini APIs.
+- **MCP Server**: Run `harkdive mcp` to expose desktop inspection and control tools to Claude Code, Codex, or Cursor.
 
-## Download & Install
+## Installation
 
-Grab the prebuilt package for your OS from [**GitHub Releases**](https://github.com/donnie0915/harkdive/releases/latest) (no Rust toolchain required):
+Download the prebuilt package for your system from [**GitHub Releases**](https://github.com/donnie0915/harkdive/releases/latest):
 
 ### macOS (Apple Silicon, macOS 14+)
 
 1. Download **`HarkDive-v0.4.0-macos-arm64.dmg`** (or `.zip`).
-2. Mount or unzip it, then run the included installer in Terminal:
+2. Mount or extract the archive, then run the installer in Terminal:
    ```bash
    bash "Install HarkDive.command"
    ```
-3. On first launch, enable **Accessibility** and **Screen Recording** for `HarkDive.app` in **System Settings → Privacy & Security**.
-4. Press **`⌘⇧H`** to open the floating bar.
+3. Grant **Accessibility** and **Screen Recording** permissions to `HarkDive.app` in **System Settings → Privacy & Security**.
+4. Press **`⌘⇧H`** to toggle the floating input bar.
 
 ### Windows (x64, Windows 10 / 11)
 
 1. Download **`HarkDive-v0.4.0-windows-x64.zip`** and extract it.
-2. Run the included installer in PowerShell:
+2. Run the installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1
    ```
-3. Press **`Ctrl+Shift+H`** to open the floating bar.
+3. Press **`Ctrl+Shift+H`** to toggle the floating input bar.
 
-## Quick Usage
+## Usage
 
-### 1. Floating Bar
-Press **`⌘⇧H`** (macOS) or **`Ctrl+Shift+H`** (Windows), type a task (e.g. *"Open Calculator and compute 123 + 456"* or *"Fill this spreadsheet row into the open browser form"*), and hit `Enter`.
+### Floating Input Bar
+Press **`⌘⇧H`** (macOS) or **`Ctrl+Shift+H`** (Windows), enter a task (for example: *"Open Calculator and compute 123 + 456"*), and press `Enter`.
 
-### 2. Command Line
+### Command Line
 ```bash
-# Check environment & available AI models
+# Check permissions and available models
 harkdive doctor
 
-# Run a desktop task
+# Run a task
 harkdive run --task "Open Calculator and compute 123 + 456"
 
-# Manage the background service
+# Check background daemon status
 harkdive daemon status
 ```
 
-### 3. Configuration (Optional)
-If you already have `codex`, `claude`, or `agy` logged in locally, HarkDive detects them automatically. To use custom API keys, edit the config file (`~/.config/harkdive/config.toml` on macOS, `%APPDATA%\harkdive\config.toml` on Windows):
+### API Key Configuration (Optional)
+Local `codex`, `claude`, and `agy` sessions are detected automatically. To configure API keys manually, edit `~/.config/harkdive/config.toml` (macOS) or `%APPDATA%\harkdive\config.toml` (Windows):
 
 ```toml
 default_provider = "openai"
@@ -67,7 +67,7 @@ api_key_env = "OPENAI_API_KEY"
 model = "gpt-4o"
 ```
 
-### 4. MCP Integration (Claude Code / Codex / Cursor)
+### MCP Configuration
 ```json
 {
   "mcpServers": {

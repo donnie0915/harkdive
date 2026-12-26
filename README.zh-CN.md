@@ -2,60 +2,60 @@
 
 # HarkDive
 
-一个类似 **Skydive** 交互体验的轻量级 **AI 电脑操作助手**，同时支持 **macOS 与 Windows**。
+类似 **Skydive** 的轻量级桌面操作工具，支持 **macOS 与 Windows**。
 
-随时呼出桌面悬浮输入框，用大白话告诉它要做什么（也支持命令行和 MCP 接入），HarkDive 就能看懂当前屏幕，帮你点击界面、批量填表，或在不同软件之间搬运文字、截图和文件。
+通过桌面悬浮输入框、命令行或 MCP 输入指令，HarkDive 可以读取当前屏幕内容，辅助完成界面点击、表单填写，以及跨应用复制文字、图片和文件。
 
-## 核心特点
+## 功能特点
 
-- **桌面悬浮输入框**：随时按 `⌘⇧H`（macOS）或 `Ctrl+Shift+H`（Windows）呼出悬浮窗，支持直接粘贴截图或拖入文件，执行时自动收窄不挡视线。
-- **看得准、点得稳**：结合系统原生控件识别与屏幕视觉截图，准确识别按钮、输入框与弹窗。
-- **极速 / 拟人随时切，动鼠标即停**：日常干活走极速模式；需要自然轨迹时一键切拟人模式。执行途中只要晃动物理鼠标或按 `Esc` 键就会立即安全停下。
-- **零门槛复用现有模型**：自动识别本机已登录的 `codex`、`claude`、`agy` 命令行账号，也支持接入任意 OpenAI、Anthropic 或 Gemini API Key。
-- **内置 MCP 服务**：通过 `harkdive mcp` 一行配置接入 Claude Code、Codex 或 Cursor，让编程助手也能帮你查看和操作桌面应用。
+- **桌面悬浮输入框**：按 `⌘⇧H`（macOS）或 `Ctrl+Shift+H`（Windows）呼出或隐藏输入框，支持粘贴截图、拖入文件，执行时自动收窄窗口。
+- **控件与视觉结合识别**：结合系统无障碍控件信息与屏幕截图定位界面元素。
+- **极速与拟人模式**：支持极速执行与模拟人工键鼠轨迹；执行过程中移动物理鼠标或按 `Esc` 键会立即停止。
+- **多模型支持**：自动识别本机已登录的 `codex`、`claude`、`agy` 命令行工具，也支持配置 OpenAI、Anthropic 或 Gemini API Key。
+- **MCP 服务**：内置 `harkdive mcp`，可接入 Claude Code、Codex 或 Cursor 调用桌面查看与操作能力。
 
 ## 下载与安装
 
-直接前往 [**GitHub Releases**](https://github.com/donnie0915/harkdive/releases/latest) 下载对应系统的预编译安装包（无需安装 Rust 编译环境）：
+前往 [**GitHub Releases**](https://github.com/donnie0915/harkdive/releases/latest) 下载对应系统的安装包：
 
 ### macOS（Apple Silicon，macOS 14+）
 
 1. 下载 **`HarkDive-v0.4.0-macos-arm64.dmg`**（或 `.zip`）。
-2. 打开 `.dmg`（或解压 `.zip`），在终端运行内置的一键安装脚本：
+2. 打开 `.dmg`（或解压 `.zip`），在终端执行安装脚本：
    ```bash
    bash "Install HarkDive.command"
    ```
-3. 首次使用前往 **系统设置 → 隐私与安全性**，为 `HarkDive.app` 开启 **辅助功能** 与 **屏幕录制** 权限。
-4. 按 **`⌘⇧H`** 呼出悬浮输入框即可使用。
+3. 首次使用在 **系统设置 → 隐私与安全性** 中，为 `HarkDive.app` 开启 **辅助功能** 与 **屏幕录制** 权限。
+4. 按 **`⌘⇧H`** 呼出悬浮输入框。
 
 ### Windows（x64，Windows 10 / 11）
 
 1. 下载 **`HarkDive-v0.4.0-windows-x64.zip`** 并解压。
-2. 在解压目录运行 PowerShell 一键安装脚本：
+2. 在解压目录运行 PowerShell 安装脚本：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1
    ```
-3. 按 **`Ctrl+Shift+H`** 呼出悬浮输入框即可使用。
+3. 按 **`Ctrl+Shift+H`** 呼出悬浮输入框。
 
-## 快速上手
+## 使用说明
 
-### 1. 悬浮窗操作
-按 **`⌘⇧H`**（macOS）或 **`Ctrl+Shift+H`**（Windows）呼出输入框，输入任务（例如：*“打开计算器算一下 123+456”* 或 *“把刚下载表格里的数据填进当前网页表单”*），回车即可执行。
+### 悬浮输入框
+按 **`⌘⇧H`**（macOS）或 **`Ctrl+Shift+H`**（Windows）打开输入框，输入要执行的操作（例如：*“打开计算器计算 123+456”*），回车开始执行。
 
-### 2. 命令行操作
+### 命令行
 ```bash
-# 检查权限环境与可用模型
+# 检查权限状态与可用模型
 harkdive doctor
 
-# 直接用一句话执行桌面任务
+# 执行桌面任务
 harkdive run --task "打开计算器计算 123 + 456"
 
-# 查看后台常驻服务状态
+# 查看后台服务状态
 harkdive daemon status
 ```
 
-### 3. 自定义 API Key（可选）
-如果本机已登录 `codex`、`claude` 或 `agy`，无需额外配置即可直接使用。如需配置自己的 API Key，编辑配置文件（macOS 为 `~/.config/harkdive/config.toml`，Windows 为 `%APPDATA%\harkdive\config.toml`）：
+### 配置 API Key（可选）
+本机已登录 `codex`、`claude` 或 `agy` 时可直接调用。如需手动配置 API Key，编辑 `~/.config/harkdive/config.toml`（macOS）或 `%APPDATA%\harkdive\config.toml`（Windows）：
 
 ```toml
 default_provider = "openai"
@@ -67,7 +67,7 @@ api_key_env = "OPENAI_API_KEY"
 model = "gpt-4o"
 ```
 
-### 4. 接入 MCP（Claude Code / Codex / Cursor）
+### 接入 MCP
 ```json
 {
   "mcpServers": {
