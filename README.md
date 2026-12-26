@@ -6,6 +6,10 @@ A lightweight, **Skydive-like** desktop automation tool for **macOS and Windows*
 
 Open the floating input bar (or use the CLI / MCP), describe the task you want to perform, and HarkDive reads the screen to click controls, fill forms, and copy text, images, or files across applications.
 
+![HarkDive Demo](./docs/demo.gif)
+
+> Video: [docs/demo.mp4](./docs/demo.mp4)
+
 ## Features
 
 - **Floating Input Bar**: Press `⌘⇧H` (macOS) or `Ctrl+Shift+H` (Windows) to open the input bar, paste screenshots or drag in files, and view step-by-step progress.
