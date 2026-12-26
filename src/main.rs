@@ -203,6 +203,12 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
+
+    /// 在常驻守护服务后台免锁录制屏幕演示视频（MP4）
+    Record {
+        #[command(subcommand)]
+        action: RecordAction,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -235,6 +241,43 @@ enum ConfigAction {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum RecordAction {
+    /// 开始后台抓帧录屏（不阻塞桌面任务锁）
+    Start {
+        /// 输出 MP4 文件路径
+        #[arg(long)]
+        output: PathBuf,
+        /// 目标最大帧率（1~30）
+        #[arg(long, default_value_t = 12)]
+        fps: u32,
+        /// 最大自动停止录制秒数
+        #[arg(long, default_value_t = 30)]
+        max_secs: u64,
+        /// 可选裁剪区域 x,y,w,h（逻辑像素，如 0,38,1512,944）
+        #[arg(long)]
+        rect: Option<String>,
+    },
+    /// 停止录制并编码输出 H.264 MP4
+    Stop,
+    /// 查看当前录制状态
+    Status,
+}
+
+struct RecorderResult {
+    temp_dir: PathBuf,
+    frames: Vec<(String, f64)>,
+    elapsed_ms: u64,
+}
+
+struct ActiveRecorder {
+    output: PathBuf,
+    fps: u32,
+    started_at: Instant,
+    stop_flag: Arc<AtomicBool>,
+    join_handle: std::thread::JoinHandle<RecorderResult>,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveTaskState {
     summary: String,
@@ -249,6 +292,7 @@ struct RuntimeContext {
     agy_pool: Option<Arc<AgyAcpPool>>,
     cancel_flag: Option<Arc<AtomicBool>>,
     active_task: Option<Arc<Mutex<Option<ActiveTaskState>>>>,
+    recorder: Option<Arc<std::sync::Mutex<Option<ActiveRecorder>>>>,
     via_daemon: bool,
     socket_path: Option<PathBuf>,
 }
@@ -761,6 +805,404 @@ async fn handle_daemon_action(
                 )
             };
             (text, String::new(), ExitCode::Ok)
+        }
+    }
+}
+
+fn capture_record_frame(rect_opt: Option<&str>, frame_path: &Path) -> Result<(), HarkError> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
+        cmd.args(["-x", "-C"]);
+        if let Some(r) = rect_opt {
+            cmd.args(["-R", r]);
+        } else {
+            cmd.arg("-m");
+        }
+        cmd.args(["-t", "jpg"]).arg(frame_path);
+        let out = cmd
+            .output()
+            .map_err(|e| HarkError::System(format!("执行 screencapture 失败: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(HarkError::System(format!(
+                "screencapture 抓帧失败: {}",
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(r) = rect_opt {
+            let nums: Vec<f64> = r
+                .split(',')
+                .filter_map(|s| s.trim().parse::<f64>().ok())
+                .collect();
+            if nums.len() == 4 {
+                let rect = harkdive::types::Rect::new(nums[0], nums[1], nums[2], nums[3]);
+                return harkdive::platform::screen::capture_rect_to_file(&rect, frame_path);
+            }
+        }
+        harkdive::platform::screen::capture_to_file(None, frame_path)
+    }
+}
+
+fn resolve_ffmpeg_binary() -> Option<PathBuf> {
+    if let Some(p) = find_cli_in_path("ffmpeg") {
+        return Some(p);
+    }
+    for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn handle_record_action(
+    action: RecordAction,
+    json: bool,
+    runtime: &RuntimeContext,
+) -> (String, String, ExitCode) {
+    let sock_path = runtime
+        .socket_path
+        .clone()
+        .unwrap_or_else(|| resolve_socket_path(None));
+
+    if !runtime.via_daemon {
+        let mut req_args = vec!["record".to_string()];
+        if json {
+            req_args.push("--json".to_string());
+        }
+        match action {
+            RecordAction::Start {
+                output,
+                fps,
+                max_secs,
+                rect,
+            } => {
+                let abs_out = if output.is_absolute() {
+                    output
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(output)
+                };
+                req_args.extend([
+                    "start".to_string(),
+                    "--output".to_string(),
+                    abs_out.to_string_lossy().into_owned(),
+                    "--fps".to_string(),
+                    fps.to_string(),
+                    "--max-secs".to_string(),
+                    max_secs.to_string(),
+                ]);
+                if let Some(r) = rect {
+                    req_args.extend(["--rect".to_string(), r]);
+                }
+            }
+            RecordAction::Stop => req_args.push("stop".to_string()),
+            RecordAction::Status => req_args.push("status".to_string()),
+        }
+        return match try_send_request(&sock_path, req_args).await {
+            Ok(resp) => (resp.stdout, resp.stderr, exit_code_from_i32(resp.exit_code)),
+            Err(e) => (
+                format_error(
+                    json,
+                    ExitCode::Error,
+                    &format!("屏幕录制需要常驻守护服务在线: {e:?}"),
+                ),
+                String::new(),
+                ExitCode::Error,
+            ),
+        };
+    }
+
+    let Some(ref slot) = runtime.recorder else {
+        return (
+            format_error(json, ExitCode::Error, "当前运行上下文未初始化录屏槽位"),
+            String::new(),
+            ExitCode::Error,
+        );
+    };
+
+    match action {
+        RecordAction::Status => {
+            let guard = slot.lock().unwrap();
+            if let Some(ref active) = *guard {
+                let elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+                let out_str = active.output.to_string_lossy().into_owned();
+                let fps = active.fps;
+                drop(guard);
+                let text = if json {
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "recording": true,
+                        "output": out_str,
+                        "fps": fps,
+                        "elapsed_ms": elapsed_ms
+                    }))
+                    .unwrap()
+                        + "\n"
+                } else {
+                    format!("recording=true output={out_str} fps={fps} elapsed={elapsed_ms}ms\n")
+                };
+                (text, String::new(), ExitCode::Ok)
+            } else {
+                drop(guard);
+                let text = if json {
+                    serde_json::to_string_pretty(&serde_json::json!({ "recording": false }))
+                        .unwrap()
+                        + "\n"
+                } else {
+                    "recording=false\n".to_string()
+                };
+                (text, String::new(), ExitCode::Ok)
+            }
+        }
+
+        RecordAction::Start {
+            output,
+            fps,
+            max_secs,
+            rect,
+        } => {
+            let fps = fps.clamp(1, 30);
+            let max_secs = max_secs.clamp(1, 300);
+            {
+                let guard = slot.lock().unwrap();
+                if guard.is_some() {
+                    return (
+                        format_error(
+                            json,
+                            ExitCode::Error,
+                            "已有正在进行的录屏会话，请先执行 harkdive record stop",
+                        ),
+                        String::new(),
+                        ExitCode::Error,
+                    );
+                }
+            }
+            if resolve_ffmpeg_binary().is_none() {
+                return (
+                    format_error(json, ExitCode::Error, "未找到 ffmpeg，无法合成 MP4 视频"),
+                    String::new(),
+                    ExitCode::Error,
+                );
+            }
+
+            let temp_dir = std::env::temp_dir().join(format!(
+                "harkdive-rec-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_millis()
+            ));
+            if let Err(e) = fs::create_dir_all(&temp_dir) {
+                return (
+                    format_error(
+                        json,
+                        ExitCode::Error,
+                        &format!("创建临时帧目录失败: {e}"),
+                    ),
+                    String::new(),
+                    ExitCode::Error,
+                );
+            }
+
+            // 先试抓首帧，立即检验屏幕录制权限与区域参数是否合法
+            let first_name = "frame_00000.jpg".to_string();
+            let first_path = temp_dir.join(&first_name);
+            if let Err(e) = capture_record_frame(rect.as_deref(), &first_path) {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return (
+                    format_error(json, ExitCode::PermissionDenied, &e.to_string()),
+                    String::new(),
+                    ExitCode::PermissionDenied,
+                );
+            }
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_flag);
+            let dir_bg = temp_dir.clone();
+            let rect_bg = rect.clone();
+            let started_at = Instant::now();
+            let interval = std::time::Duration::from_millis((1000 / fps) as u64);
+            let max_dur = std::time::Duration::from_secs(max_secs);
+
+            let join_handle = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let mut frames = vec![(first_name, 0.0f64)];
+                let mut idx: usize = 1;
+                while !stop_bg.load(Ordering::SeqCst) && t0.elapsed() < max_dur {
+                    let tick_start = Instant::now();
+                    let elapsed_before = t0.elapsed().as_secs_f64();
+                    let fname = format!("frame_{idx:05}.jpg");
+                    let fpath = dir_bg.join(&fname);
+                    if capture_record_frame(rect_bg.as_deref(), &fpath).is_ok() {
+                        frames.push((fname, elapsed_before));
+                        idx += 1;
+                    }
+                    let spent = tick_start.elapsed();
+                    if spent < interval {
+                        let mut remain = interval - spent;
+                        let step = std::time::Duration::from_millis(10);
+                        while remain > std::time::Duration::ZERO
+                            && !stop_bg.load(Ordering::SeqCst)
+                        {
+                            let s = remain.min(step);
+                            std::thread::sleep(s);
+                            remain = remain.saturating_sub(s);
+                        }
+                    }
+                }
+                RecorderResult {
+                    temp_dir: dir_bg,
+                    frames,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                }
+            });
+
+            let out_str = output.to_string_lossy().into_owned();
+            {
+                let mut guard = slot.lock().unwrap();
+                *guard = Some(ActiveRecorder {
+                    output,
+                    fps,
+                    started_at,
+                    stop_flag,
+                    join_handle,
+                });
+            }
+
+            let text = if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "recording",
+                    "output": out_str,
+                    "fps": fps,
+                    "max_secs": max_secs
+                }))
+                .unwrap()
+                    + "\n"
+            } else {
+                format!("已开始屏幕录制 -> {out_str} (fps={fps}, max_secs={max_secs})\n")
+            };
+            (text, String::new(), ExitCode::Ok)
+        }
+
+        RecordAction::Stop => {
+            let active_opt = {
+                let mut guard = slot.lock().unwrap();
+                guard.take()
+            };
+            let Some(active) = active_opt else {
+                return (
+                    format_error(json, ExitCode::Error, "当前没有正在进行的录屏会话"),
+                    String::new(),
+                    ExitCode::Error,
+                );
+            };
+            active.stop_flag.store(true, Ordering::SeqCst);
+            let encode_res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+                let rec = active
+                    .join_handle
+                    .join()
+                    .map_err(|_| "录屏抓帧线程异常退出".to_string())?;
+                if rec.frames.is_empty() {
+                    let _ = fs::remove_dir_all(&rec.temp_dir);
+                    return Err("未采集到任何有效视频帧".to_string());
+                }
+                let ffmpeg = resolve_ffmpeg_binary()
+                    .ok_or_else(|| "未找到 ffmpeg 可执行文件".to_string())?;
+                if let Some(parent) = active.output.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+
+                let total_secs = (rec.elapsed_ms as f64 / 1000.0).max(0.1);
+                let mut concat_body = String::from("ffconcat version 1.0\n");
+                for i in 0..rec.frames.len() {
+                    let (ref fname, ts) = rec.frames[i];
+                    let next_ts = if i + 1 < rec.frames.len() {
+                        rec.frames[i + 1].1
+                    } else {
+                        total_secs.max(ts + 0.12)
+                    };
+                    let dur = (next_ts - ts).max(0.02);
+                    concat_body.push_str(&format!("file '{fname}'\nduration {dur:.4}\n"));
+                }
+                if let Some((ref last_name, _)) = rec.frames.last() {
+                    concat_body.push_str(&format!("file '{last_name}'\n"));
+                }
+                let concat_path = rec.temp_dir.join("concat.txt");
+                fs::write(&concat_path, concat_body)
+                    .map_err(|e| format!("写入 concat 清单失败: {e}"))?;
+
+                let vf = format!("fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                let out = std::process::Command::new(ffmpeg)
+                    .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+                    .arg(&concat_path)
+                    .args([
+                        "-vf",
+                        &vf,
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "20",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                    ])
+                    .arg(&active.output)
+                    .output()
+                    .map_err(|e| format!("调用 ffmpeg 失败: {e}"))?;
+                let frame_count = rec.frames.len();
+                let elapsed_ms = rec.elapsed_ms;
+                let _ = fs::remove_dir_all(&rec.temp_dir);
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("ffmpeg 编码失败: {}", err.trim()));
+                }
+                let bytes = fs::metadata(&active.output).map(|m| m.len()).unwrap_or(0);
+                Ok(serde_json::json!({
+                    "status": "saved",
+                    "output": active.output.to_string_lossy(),
+                    "frames": frame_count,
+                    "duration_ms": elapsed_ms,
+                    "bytes": bytes
+                }))
+            })
+            .await;
+
+            match encode_res {
+                Ok(Ok(val)) => {
+                    let text = if json {
+                        serde_json::to_string_pretty(&val).unwrap() + "\n"
+                    } else {
+                        format!(
+                            "录屏已保存: {} (frames={}, duration={}ms, bytes={})\n",
+                            val["output"].as_str().unwrap_or("-"),
+                            val["frames"].as_u64().unwrap_or(0),
+                            val["duration_ms"].as_u64().unwrap_or(0),
+                            val["bytes"].as_u64().unwrap_or(0)
+                        )
+                    };
+                    (text, String::new(), ExitCode::Ok)
+                }
+                Ok(Err(msg)) => (
+                    format_error(json, ExitCode::Error, &msg),
+                    String::new(),
+                    ExitCode::Error,
+                ),
+                Err(e) => (
+                    format_error(json, ExitCode::Error, &format!("编码任务异常: {e}")),
+                    String::new(),
+                    ExitCode::Error,
+                ),
+            }
         }
     }
 }
@@ -1829,6 +2271,8 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
 
         Commands::Daemon { action } => handle_daemon_action(action, cli.json, runtime).await,
 
+        Commands::Record { action } => handle_record_action(action, cli.json, runtime).await,
+
         Commands::Mcp { .. } => (
             format_error(cli.json, ExitCode::Error, "不能在 daemon 内部嵌套调用 mcp"),
             String::new(),
@@ -1962,11 +2406,13 @@ async fn main() {
         let desktop_lock = Arc::new(Mutex::new(()));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let active_task = Arc::new(Mutex::new(None));
+        let recorder = Arc::new(std::sync::Mutex::new(None));
         let runtime = RuntimeContext {
             codex_pool: Some(Arc::clone(&pool)),
             agy_pool: agy_pool.clone(),
             cancel_flag: Some(Arc::clone(&cancel_flag)),
             active_task: Some(Arc::clone(&active_task)),
+            recorder: Some(Arc::clone(&recorder)),
             via_daemon: true,
             socket_path: Some(sock_path.clone()),
         };
