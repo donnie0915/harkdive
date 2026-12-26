@@ -2,9 +2,9 @@ English | [简体中文](./README.zh-CN.md)
 
 # HarkDive
 
-A lightweight desktop AI assistant that **helps you operate your computer** on **macOS and Windows**.
+A lightweight, **Skydive-like** desktop AI assistant that **helps you operate your computer** on **macOS and Windows**.
 
-Type what you want in plain language — via the floating input bar, CLI, or MCP — and HarkDive reads the screen, clicks buttons, fills forms, and moves text, images, or files across apps for you.
+Inspired by Skydive's floating command bar experience: type what you want in plain language — via the floating input bar, CLI, or MCP — and HarkDive reads the screen, clicks buttons, fills forms, and moves text, images, or files across apps for you.
 
 ## Features
 
