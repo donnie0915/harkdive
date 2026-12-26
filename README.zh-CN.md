@@ -8,7 +8,7 @@
 
 ![HarkDive 演示](./docs/demo.gif)
 
-> 视频原片：[docs/demo.mp4](./docs/demo.mp4)
+> 高清视频（MP4）：[下载观看](https://github.com/donnie0915/harkdive/releases/download/v0.4.0/harkdive-demo.mp4)
 
 ## 功能特点
 

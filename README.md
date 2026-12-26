@@ -8,7 +8,7 @@ Open the floating input bar (or use the CLI / MCP), describe the task you want t
 
 ![HarkDive Demo](./docs/demo.gif)
 
-> Video: [docs/demo.mp4](./docs/demo.mp4)
+> HD Video (MP4): [Download / Watch](https://github.com/donnie0915/harkdive/releases/download/v0.4.0/harkdive-demo.mp4)
 
 ## Features
 
