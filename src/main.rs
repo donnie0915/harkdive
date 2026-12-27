@@ -344,6 +344,25 @@ fn summarize_task(cmd: &Commands) -> Option<String> {
     }
 }
 
+/// 纯函数：用户未显式传 `--max-steps` 时，对持续闯关游戏/批量循环任务自动放宽步数上限至 60。
+fn resolve_effective_max_steps(explicit: Option<usize>, cfg_default: usize, task: &str) -> usize {
+    if let Some(m) = explicit {
+        return m;
+    }
+    let low = task.to_lowercase();
+    let is_continuous_task = low.contains("2048")
+        || low.contains("通关")
+        || low.contains("一直玩")
+        || low.contains("连续玩")
+        || (low.contains("玩") && low.contains("游戏"))
+        || (low.contains("play ") && (low.contains("game") || low.contains("until")));
+    if is_continuous_task {
+        cfg_default.max(60)
+    } else {
+        cfg_default
+    }
+}
+
 #[cfg(unix)]
 fn current_uid_string() -> Result<String, HarkError> {
     let out = std::process::Command::new("/usr/bin/id")
@@ -2175,12 +2194,14 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                     None
                 };
 
+            let effective_max_steps =
+                resolve_effective_max_steps(max_steps, cfg.max_steps, &task);
             let loop_cfg = LoopConfig {
                 task,
                 app_filter: app,
                 assert_window,
                 fullscreen: screen,
-                max_steps: max_steps.unwrap_or(cfg.max_steps),
+                max_steps: effective_max_steps,
                 max_depth,
                 human_mode,
                 idle_threshold_secs: idle.unwrap_or(cfg.idle_threshold_secs),
@@ -2661,5 +2682,13 @@ mod tests {
         assert_eq!(report.apps, vec!["WeChat", "Google Chrome", "Finder"]);
         assert_eq!(report.windows.len(), 5);
         assert_eq!(report.windows[0].app, "WeChat");
+    }
+
+    #[test]
+    fn test_resolve_effective_max_steps_expands_for_continuous_games() {
+        assert_eq!(resolve_effective_max_steps(Some(12), 20, "玩一下2048的游戏"), 12);
+        assert_eq!(resolve_effective_max_steps(None, 20, "打开计算器算 1+1"), 20);
+        assert_eq!(resolve_effective_max_steps(None, 20, "你玩一下2048的游戏"), 60);
+        assert_eq!(resolve_effective_max_steps(None, 20, "play 2048 until game over"), 60);
     }
 }

@@ -617,6 +617,53 @@ where
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 });
             }
+            Action::RepeatKeys {
+                keys,
+                fallback_keys,
+                max_rounds,
+                interval_ms,
+                stop_texts,
+            } => {
+                if crate::platform::input::expand_key_tokens(keys).is_empty() {
+                    return Err(HarkError::InvalidInput(
+                        "repeat_keys 的 keys 不能为空".to_string(),
+                    ));
+                }
+                let rounds = (*max_rounds).clamp(1, 300);
+                let gap_ms = if opts.human_mode {
+                    (*interval_ms).max(80).clamp(80, 2000)
+                } else {
+                    (*interval_ms).clamp(18, 2000)
+                };
+                let resolved = if opts.dry_run {
+                    format!(
+                        "[dry-run] repeat_keys keys=[{}] fallback=[{}] max_rounds={rounds} interval_ms={gap_ms}",
+                        keys.join(","),
+                        fallback_keys.join(",")
+                    )
+                } else {
+                    if let Some(sub) = opts.assert_window {
+                        window_checker(opts.app_filter, sub)?;
+                    }
+                    let app_filter = opts.app_filter;
+                    run_repeat_keys_with_probe(
+                        input,
+                        keys,
+                        fallback_keys,
+                        rounds,
+                        gap_ms,
+                        stop_texts,
+                        opts.human_mode,
+                        || ax::quick_window_elements(app_filter),
+                    )?
+                };
+                logs.push(ActionLog {
+                    action: action.clone(),
+                    resolved,
+                    dry_run: opts.dry_run,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
+            }
             Action::Scroll { target, dx, dy } => {
                 if !opts.dry_run {
                     if let Some(sub) = opts.assert_window {
@@ -704,6 +751,175 @@ where
 /// 生产默认窗口断言函数。
 pub fn default_window_checker(app_filter: Option<&str>, substr: &str) -> Result<(), HarkError> {
     ax::assert_window_title(app_filter, substr).map(|_| ())
+}
+
+fn extract_content_labels_and_fingerprint(elems: &[UiElement]) -> (Vec<String>, String) {
+    let mut labels = Vec::new();
+    let mut fp = String::new();
+    for el in elems {
+        if ax::is_top_browser_tab(el) {
+            continue;
+        }
+        let raw = if !el.title.is_empty() {
+            el.title.as_str()
+        } else if !el.value.is_empty() {
+            el.value.as_str()
+        } else {
+            el.description.as_str()
+        };
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        labels.push(clean.to_lowercase());
+        let [cx, cy] = el.norm_center;
+        fp.push_str(clean);
+        fp.push('@');
+        fp.push_str(&(cx.round() as i32).to_string());
+        fp.push(',');
+        fp.push_str(&(cy.round() as i32).to_string());
+        fp.push('|');
+    }
+    (labels, fp)
+}
+
+fn check_new_stop_text_hit(
+    curr_labels: &[String],
+    initial_labels: &std::collections::HashSet<String>,
+    stop_lows: &[String],
+) -> Option<String> {
+    if stop_lows.is_empty() {
+        return None;
+    }
+    for lbl in curr_labels {
+        if initial_labels.contains(lbl) {
+            continue;
+        }
+        for sw in stop_lows {
+            let is_numeric_target = sw.chars().all(|c| c.is_ascii_digit());
+            if is_numeric_target {
+                if lbl == sw {
+                    return Some(sw.clone());
+                }
+            } else if lbl.contains(sw.as_str()) {
+                return Some(sw.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 本地零模型自适应高频循环执行器：
+/// 连续敲击 `keys` 序列，结合窗口 AX 状态探针自动识别僵局触发 `fallback_keys` 破局，
+/// 并在命中新增 `stop_texts` 或全方向无变化时立即停止。
+pub fn run_repeat_keys_with_probe<F>(
+    input: &dyn InputController,
+    keys: &[String],
+    fallback_keys: &[String],
+    max_rounds: u32,
+    gap_ms: u64,
+    stop_texts: &[String],
+    human_mode: bool,
+    mut probe_elements: F,
+) -> Result<String, HarkError>
+where
+    F: FnMut() -> Vec<UiElement>,
+{
+    let stop_lows: Vec<String> = stop_texts
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let init_elems = probe_elements();
+    let (init_labels_vec, mut prev_fp) = extract_content_labels_and_fingerprint(&init_elems);
+    let has_ax = !prev_fp.is_empty();
+    let initial_labels: std::collections::HashSet<String> = init_labels_vec.into_iter().collect();
+
+    let mut executed_rounds = 0u32;
+    let mut total_keys = 0u32;
+    let mut stalled_rounds = 0u32;
+    let mut stop_reason = "max_rounds_reached".to_string();
+
+    'outer: for _ in 0..max_rounds {
+        for k in keys {
+            input.press_key(std::slice::from_ref(k), human_mode)?;
+            total_keys += 1;
+            if gap_ms > 0 {
+                std::thread::sleep(Duration::from_millis(gap_ms));
+            }
+        }
+        executed_rounds += 1;
+
+        if !has_ax && stop_lows.is_empty() {
+            continue;
+        }
+
+        let curr_elems = probe_elements();
+        let (curr_labels, curr_fp) = extract_content_labels_and_fingerprint(&curr_elems);
+        if let Some(hit) = check_new_stop_text_hit(&curr_labels, &initial_labels, &stop_lows) {
+            stop_reason = format!("stop_text:{hit}");
+            break 'outer;
+        }
+
+        if has_ax && !curr_fp.is_empty() {
+            if curr_fp != prev_fp {
+                stalled_rounds = 0;
+                prev_fp = curr_fp;
+                continue;
+            }
+
+            let mut broke_stall = false;
+            for fb in fallback_keys {
+                input.press_key(std::slice::from_ref(fb), human_mode)?;
+                total_keys += 1;
+                if gap_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(gap_ms));
+                }
+                let fb_elems = probe_elements();
+                let (fb_labels, fb_fp) = extract_content_labels_and_fingerprint(&fb_elems);
+                if let Some(hit) = check_new_stop_text_hit(&fb_labels, &initial_labels, &stop_lows)
+                {
+                    stop_reason = format!("stop_text:{hit}");
+                    break 'outer;
+                }
+                if !fb_fp.is_empty() && fb_fp != curr_fp {
+                    if let Some(primary_first) = keys.first() {
+                        input.press_key(std::slice::from_ref(primary_first), human_mode)?;
+                        total_keys += 1;
+                        if gap_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(gap_ms));
+                        }
+                    }
+                    let after_elems = probe_elements();
+                    let (after_labels, after_fp) =
+                        extract_content_labels_and_fingerprint(&after_elems);
+                    if let Some(hit) =
+                        check_new_stop_text_hit(&after_labels, &initial_labels, &stop_lows)
+                    {
+                        stop_reason = format!("stop_text:{hit}");
+                        break 'outer;
+                    }
+                    prev_fp = if after_fp.is_empty() { fb_fp } else { after_fp };
+                    stalled_rounds = 0;
+                    broke_stall = true;
+                    break;
+                }
+            }
+
+            if !broke_stall {
+                stalled_rounds += 1;
+                if !fallback_keys.is_empty() || stalled_rounds >= 2 {
+                    stop_reason = "no_more_moves".to_string();
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    Ok(format!(
+        "repeat_keys rounds={executed_rounds} total_keys={total_keys} reason={stop_reason}"
+    ))
 }
 
 fn is_paste_key_combo(keys: &[String]) -> bool {
@@ -1103,5 +1319,74 @@ mod tests {
         assert_eq!(effective_wait_ms(800, 1, &mid_and_end, false), 250);
         assert_eq!(effective_wait_ms(800, 3, &mid_and_end, false), 150);
         assert_eq!(effective_wait_ms(80, 3, &mid_and_end, false), 80);
+    }
+
+    #[test]
+    fn test_repeat_keys_fallback_breaker_and_smart_stop_text() {
+        use std::sync::Mutex;
+        use crate::types::Rect;
+
+        struct RecordKeys(Mutex<Vec<String>>);
+        impl InputController for RecordKeys {
+            fn open_app(&self, _n: &str) -> Result<(), HarkError> { Ok(()) }
+            fn move_mouse(&self, _t: (f64, f64), _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn click(&self, _a: (f64, f64), _b: crate::types::MouseButton, _c: u32, _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn drag(&self, _f: (f64, f64), _t: (f64, f64), _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn type_text(&self, _t: &str, _s: bool, _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn press_key(&self, keys: &[String], _h: bool) -> Result<(), HarkError> {
+                self.0.lock().unwrap().push(keys.join("+"));
+                Ok(())
+            }
+            fn scroll(&self, _a: (f64, f64), _dx: i32, _dy: i32, _h: bool) -> Result<(), HarkError> { Ok(()) }
+        }
+
+        let mk_el = |val: &str, x: f64| UiElement {
+            ref_id: "@e1".to_string(),
+            role: "AXStaticText".to_string(),
+            title: String::new(),
+            value: val.to_string(),
+            description: String::new(),
+            bounds: Rect::new(x, 300.0, 50.0, 40.0),
+            norm_center: [x, 400.0],
+            norm_bounds: [x - 20.0, 380.0, x + 20.0, 420.0],
+        };
+
+        let frames = vec![
+            vec![mk_el("2048 Game", 500.0), mk_el("4", 370.0)],
+            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 450.0)],
+            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 450.0)],
+            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 370.0)],
+            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("16", 370.0)],
+            vec![mk_el("2048 Game", 500.0), mk_el("Score: 4096", 500.0), mk_el("2048", 610.0)],
+        ];
+        let mut cursor = 0usize;
+        let rec = RecordKeys(Mutex::new(Vec::new()));
+        let summary = run_repeat_keys_with_probe(
+            &rec,
+            &["ArrowDown".to_string(), "ArrowRight".to_string()],
+            &["ArrowLeft".to_string(), "ArrowUp".to_string()],
+            20,
+            0,
+            &["2048".to_string(), "Game Over".to_string()],
+            false,
+            || {
+                let idx = cursor.min(frames.len() - 1);
+                cursor += 1;
+                frames[idx].clone()
+            },
+        )
+        .unwrap();
+
+        assert!(summary.contains("reason=stop_text:2048"), "summary={summary}");
+        let pressed = rec.0.lock().unwrap().clone();
+        assert_eq!(
+            pressed,
+            vec![
+                "ArrowDown", "ArrowRight",
+                "ArrowDown", "ArrowRight",
+                "ArrowLeft", "ArrowDown",
+                "ArrowDown", "ArrowRight",
+            ]
+        );
     }
 }

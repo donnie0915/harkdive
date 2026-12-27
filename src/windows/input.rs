@@ -518,7 +518,7 @@ impl InputController for WindowsInput {
                 }
                 Self::send_inputs(&[Self::make_vk_input(k, false), Self::make_vk_input(k, true)])?;
                 if idx + 1 < main_keys.len() {
-                    thread::sleep(Duration::from_millis(if human_mode { 40 } else { 15 }));
+                    thread::sleep(Duration::from_millis(if human_mode { 65 } else { 42 }));
                 }
             }
             return Ok(());

@@ -114,7 +114,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_exec",
-            "description": "零模型确定性执行一批原子桌面动作（open_app / open_url / focus_window / assert_window / read_clipboard / write_clipboard_image / write_clipboard_files / find_recent_files / remember / click / move / drag / type_text / press_key / scroll / wait）。",
+            "description": "零模型确定性执行一批原子桌面动作（open_app / open_url / focus_window / assert_window / read_clipboard / write_clipboard_image / write_clipboard_files / find_recent_files / remember / click / move / drag / type_text / press_key / repeat_keys / scroll / wait）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],

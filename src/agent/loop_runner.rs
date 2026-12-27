@@ -299,6 +299,7 @@ fn batch_has_physical_input(actions: &[Action]) -> bool {
                 | Action::Drag { .. }
                 | Action::TypeText { .. }
                 | Action::PressKey { .. }
+                | Action::RepeatKeys { .. }
                 | Action::Scroll { .. }
         )
     })
@@ -1040,7 +1041,12 @@ pub async fn run_loop(
             }
         };
 
-        let elements_text = ax::format_elements_for_prompt(&obs.elements, 260);
+        let elements_text = ax::format_elements_for_prompt_filtered(
+            &obs.elements,
+            obs.window_title.as_deref(),
+            &cfg.task,
+            260,
+        );
         let used_ax_only =
             try_ax_only && obs.diff_thumb.is_none() && obs.som_jpeg.is_none() && !obs.elements.is_empty();
         let ax_changed = match (&prev_elements_text, obs.elements.is_empty()) {

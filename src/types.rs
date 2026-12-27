@@ -245,6 +245,14 @@ fn default_recent_minutes() -> u64 {
     1440
 }
 
+fn default_repeat_max_rounds() -> u32 {
+    40
+}
+
+fn default_repeat_interval_ms() -> u64 {
+    45
+}
+
 /// 原子动作协议。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -303,6 +311,17 @@ pub enum Action {
     },
     PressKey {
         keys: Vec<String>,
+    },
+    RepeatKeys {
+        keys: Vec<String>,
+        #[serde(default)]
+        fallback_keys: Vec<String>,
+        #[serde(default = "default_repeat_max_rounds")]
+        max_rounds: u32,
+        #[serde(default = "default_repeat_interval_ms")]
+        interval_ms: u64,
+        #[serde(default)]
+        stop_texts: Vec<String>,
     },
     Scroll {
         #[serde(default)]
@@ -738,6 +757,21 @@ mod tests {
             files_act,
             Action::WriteClipboardFiles {
                 paths: vec!["/tmp/a.xlsx".to_string(), "/tmp/b.pdf".to_string()],
+            }
+        );
+
+        let repeat_act: Action = serde_json::from_str(
+            r#"{"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft","ArrowUp"],"max_rounds":120,"stop_texts":["2048","Game Over"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            repeat_act,
+            Action::RepeatKeys {
+                keys: vec!["ArrowDown".to_string(), "ArrowRight".to_string()],
+                fallback_keys: vec!["ArrowLeft".to_string(), "ArrowUp".to_string()],
+                max_rounds: 120,
+                interval_ms: 45,
+                stop_texts: vec!["2048".to_string(), "Game Over".to_string()],
             }
         );
     }

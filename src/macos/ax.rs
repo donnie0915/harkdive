@@ -581,6 +581,134 @@ pub fn format_elements_for_prompt(elements: &[UiElement], limit: usize) -> Strin
     lines.join("\n")
 }
 
+/// 纯函数：判断控件是否为窗口顶栏区域（`norm_bounds[3] <= 68.0`）的浏览器标签页项。
+pub fn is_top_browser_tab(el: &UiElement) -> bool {
+    (el.role == "AXRadioButton" || el.role == "AXTab") && el.norm_bounds[3] <= 68.0
+}
+
+/// 纯函数：判断控件是否为被密集挤压的后台小标签（宽度 `< 75.0` 归一化单位，即不足窗口宽 7.5%）。
+pub fn is_cramped_browser_tab(el: &UiElement) -> bool {
+    is_top_browser_tab(el) && (el.norm_bounds[2] - el.norm_bounds[0]) < 75.0
+}
+
+/// 纯函数：当浏览器顶栏打开了大量标签页（`> 6` 个）且用户任务未提及切换标签页时，
+/// 仅保留当前激活标签页及标题与用户任务关键词相关的标签页，剔除数十个无关后台标签噪音。
+pub fn filter_elements_for_task<'a>(
+    elements: &'a [UiElement],
+    window_title: Option<&str>,
+    task: &str,
+) -> Vec<&'a UiElement> {
+    let top_tab_count = elements.iter().filter(|e| is_top_browser_tab(e)).count();
+    if top_tab_count <= 6 {
+        return elements.iter().collect();
+    }
+    let task_low = task.to_lowercase();
+    if task_low.contains("标签") || task_low.contains("tab") {
+        return elements.iter().collect();
+    }
+    let win_low = window_title
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    elements
+        .iter()
+        .filter(|el| {
+            if !is_top_browser_tab(el) {
+                return true;
+            }
+            if el.value == "1" || el.value.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            let title_low = if !el.title.is_empty() {
+                el.title.trim().to_lowercase()
+            } else {
+                el.description.trim().to_lowercase()
+            };
+            if title_low.is_empty() {
+                return false;
+            }
+            // 1. 匹配当前激活窗口标题
+            if let Some(ref wl) = win_low {
+                let prefix: String = wl.chars().take(12).collect();
+                if wl.contains(&title_low)
+                    || title_low.contains(wl.as_str())
+                    || (!prefix.is_empty() && title_low.contains(&prefix))
+                {
+                    return true;
+                }
+            }
+            // 2. 标签标题核心词命中用户任务描述
+            let core: String = title_low.chars().take(8).collect();
+            if core.chars().count() >= 2 && task_low.contains(&core) {
+                return true;
+            }
+            false
+        })
+        .collect()
+}
+
+/// 按当前任务过滤无关后台浏览器标签后，将 AX 控件列表格式化为紧凑 Prompt 文本（保留原 `@eN` 编号不变）。
+pub fn format_elements_for_prompt_filtered(
+    elements: &[UiElement],
+    window_title: Option<&str>,
+    task: &str,
+    limit: usize,
+) -> String {
+    let filtered = filter_elements_for_task(elements, window_title, task);
+    if filtered.is_empty() {
+        return "（无可用 AX 控件，请根据截图使用归一化坐标 norm:[x,y] 操作）".to_string();
+    }
+    let mut lines = Vec::new();
+    for el in filtered.iter().take(limit) {
+        let label = if !el.title.is_empty() {
+            el.title.as_str()
+        } else if !el.description.is_empty() {
+            el.description.as_str()
+        } else if !el.value.is_empty() {
+            el.value.as_str()
+        } else {
+            ""
+        };
+        let short_role = el.role.strip_prefix("AX").unwrap_or(&el.role);
+        let [cx, cy] = el.norm_center;
+        if label.is_empty() {
+            lines.push(format!("{} [{short_role}] norm=({cx:.0},{cy:.0})", el.ref_id));
+        } else {
+            lines.push(format!(
+                "{} [{short_role}] \"{label}\" norm=({cx:.0},{cy:.0})",
+                el.ref_id
+            ));
+        }
+    }
+    if filtered.len() > limit {
+        lines.push(format!(
+            "...（共 {} 个有效控件，已截断至前 {limit} 个）",
+            filtered.len()
+        ));
+    }
+    lines.join("\n")
+}
+
+/// 零截屏极速读取当前目标窗口（或前台窗口）的业务 AX 控件列表（供 `repeat_keys` 毫秒级状态监测使用）。
+#[cfg(target_os = "macos")]
+pub fn quick_window_elements(app_filter: Option<&str>) -> Vec<UiElement> {
+    if !state::check_accessibility() {
+        return Vec::new();
+    }
+    let win_opt = if app_filter.is_some() {
+        state::find_target_window(app_filter)
+    } else {
+        state::frontmost_window()
+    };
+    let Some(win) = win_opt else {
+        return Vec::new();
+    };
+    let overlays = state::list_same_pid_overlay_windows(win.pid);
+    let allowed = state::collect_foreground_window_rects(&win, &overlays);
+    let (region, _) = state::compute_capture_region(&win, &overlays, &state::main_screen_rect());
+    extract_elements_for_pid_in_windows(win.pid, &region, &allowed, 10)
+}
+
 /// 纯函数：判断查询子串 `needle` 是否匹配应用身份本身（含 `app_name`/`owner_name` 及其双向别名）。
 /// 用于无标题/低 AX 窗口（如 WeChat）在 `focus_window(app="WeChat", title_contains="微信")` 下正确识别命中。
 pub fn needle_matches_app_identity(app_name: &str, owner_name: &str, needle: &str) -> bool {
@@ -1281,5 +1409,48 @@ mod tests {
         assert_eq!(elems[0].value, "Recents");
         assert_eq!(elems[1].ref_id, "@e2");
         assert_eq!(elems[1].role, "AXRow");
+    }
+
+    #[test]
+    fn test_filter_elements_for_task_hides_irrelevant_browser_tabs() {
+        let mut elems = Vec::new();
+        for i in 1..=10 {
+            let title = match i {
+                3 => "2048 Game - Lift & Shift",
+                7 => " Project Doc ",
+                _ => "Background Tab",
+            };
+            elems.push(UiElement {
+                ref_id: format!("@e{i}"),
+                role: "AXRadioButton".to_string(),
+                title: title.to_string(),
+                value: String::new(),
+                description: String::new(),
+                bounds: Rect::new(i as f64 * 35.0, 4.0, 34.0, 36.0),
+                norm_center: [i as f64 * 35.0, 22.0],
+                norm_bounds: [i as f64 * 35.0 - 17.0, 0.0, i as f64 * 35.0 + 17.0, 44.0],
+            });
+        }
+        elems.push(UiElement {
+            ref_id: "@e11".to_string(),
+            role: "AXStaticText".to_string(),
+            title: String::new(),
+            value: "Score: 16".to_string(),
+            description: String::new(),
+            bounds: Rect::new(400.0, 300.0, 80.0, 30.0),
+            norm_center: [500.0, 315.0],
+            norm_bounds: [460.0, 300.0, 540.0, 330.0],
+        });
+
+        let kept = filter_elements_for_task(&elems, Some("2048 Game"), "你玩一下2048的游戏");
+        let ids: Vec<&str> = kept.iter().map(|e| e.ref_id.as_str()).collect();
+        assert_eq!(ids, vec!["@e3", "@e11"]);
+
+        let kept2 = filter_elements_for_task(&elems, Some("2048 Game"), "打开 Project Doc 看看");
+        let ids2: Vec<&str> = kept2.iter().map(|e| e.ref_id.as_str()).collect();
+        assert_eq!(ids2, vec!["@e3", "@e7", "@e11"]);
+
+        let kept3 = filter_elements_for_task(&elems, Some("2048 Game"), "关掉最后一个标签页");
+        assert_eq!(kept3.len(), 11);
     }
 }

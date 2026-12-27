@@ -21,8 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use crate::macos::ax::{
-    clean_invisible_chars, format_elements_for_prompt, is_oversized_empty_placeholder,
-    label_limit_for_role, matches_window_substr, needle_matches_app_identity, FocusWindowOutcome,
+    clean_invisible_chars, filter_elements_for_task, format_elements_for_prompt,
+    format_elements_for_prompt_filtered, is_cramped_browser_tab, is_oversized_empty_placeholder,
+    is_top_browser_tab, label_limit_for_role, matches_window_substr, needle_matches_app_identity,
+    FocusWindowOutcome,
 };
 use crate::types::{HarkError, Rect, UiElement, WindowInfo};
 use crate::windows::state;
@@ -315,4 +317,12 @@ pub fn assert_window_title(app_filter: Option<&str>, substr: &str) -> Result<Win
             win.owner_name, win.title, substr
         )))
     }
+}
+
+/// 零截屏极速读取当前目标窗口（或前台窗口）的 UIA 控件列表（供 `repeat_keys` 毫秒级状态监测使用）。
+pub fn quick_window_elements(app_filter: Option<&str>) -> Vec<UiElement> {
+    let Some(win) = state::find_target_window(app_filter) else {
+        return Vec::new();
+    };
+    extract_elements_for_window(Some(win.id), &win.bounds, 10)
 }

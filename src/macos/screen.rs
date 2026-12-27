@@ -473,8 +473,16 @@ pub fn draw_som_overlay_ex(
     }
     let w = canvas.width() as f64;
     let h = canvas.height() as f64;
+    let hide_cramped_tabs = elements
+        .iter()
+        .filter(|e| crate::macos::ax::is_cramped_browser_tab(e))
+        .count()
+        > 6;
 
     for el in elements {
+        if hide_cramped_tabs && crate::macos::ax::is_cramped_browser_tab(el) {
+            continue;
+        }
         let [nx1, ny1, nx2, ny2] = el.norm_bounds;
         let x1 = (nx1 / 1000.0 * w).round() as i32;
         let y1 = (ny1 / 1000.0 * h).round() as i32;
