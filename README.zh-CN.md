@@ -8,7 +8,7 @@
 
 ![HarkDive 演示](./docs/demo.gif)
 
-> 高清视频（MP4）：[下载观看](https://github.com/donnie0915/harkdive/releases/download/v0.4.0/harkdive-demo.mp4)
+> 高清视频（MP4）：[下载观看](https://github.com/donnie0915/harkdive/releases/latest/download/harkdive-demo.mp4)
 
 ## 功能特点
 
@@ -24,7 +24,7 @@
 
 ### macOS（Apple Silicon，macOS 14+）
 
-1. 下载 **`HarkDive-v0.4.0-macos-arm64.dmg`**（或 `.zip`）。
+1. 下载 **`HarkDive-v0.4.1-macos-arm64.dmg`**（或 `.zip`）。
 2. 打开 `.dmg`（或解压 `.zip`），在终端执行安装脚本：
    ```bash
    bash "Install HarkDive.command"
@@ -34,7 +34,7 @@
 
 ### Windows（x64，Windows 10 / 11）
 
-1. 下载 **`HarkDive-v0.4.0-windows-x64.zip`** 并解压。
+1. 下载 **`HarkDive-v0.4.1-windows-x64.zip`** 并解压。
 2. 在解压目录运行 PowerShell 安装脚本：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1

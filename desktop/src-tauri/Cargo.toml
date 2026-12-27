@@ -2,7 +2,7 @@
 
 [package]
 name = "harkdive-overlay"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
 description = "HarkDive 跨 macOS + Windows 悬浮指令窗（Tauri v2 + 零前端构建）"
