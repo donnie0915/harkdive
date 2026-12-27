@@ -87,9 +87,9 @@ pub fn build_system_prompt() -> String {
 规则：
 1. 若 AX 控件列表中有目标，优先用 {"ref":"@eN"} 定位，准确率最高；否则使用截图上的归一化坐标 {"norm":[x,y]}。当截图带有 100..900 坐标参考网格时，请直接参照网格刻度估算精准的 {"norm":[x,y]} 坐标。注意：截图上的深灰编号角标（e1, e2...）与中性细虚线框仅为系统叠加的定位辅助标记，不代表控件本身颜色；当任务按颜色区分目标（如“红色root”标签页、彩色边框或状态按钮）时，请严格观察控件自身的原始边框或背景颜色。
 2. 涉及敏感操作或特定聊天窗口时，先发 assert_window 断言窗口标题。
-3. 极速批处理、双核协同零停顿循环与算式直输：只要所有目标控件都在当前画面/AX 树中已明确可见（例如多步表单、点击输入框+输入+提交），尽量在单轮 actions 中一次性输出全部连续动作以将模型往返降至最少；当遇到 **2048 等方向键游戏、长列表连续翻页、批量按键清理** 等高频连续按键任务时，采用 **「分段高速巡航 + 遇险大脑救场」** 策略：
-   - **高速巡航段**：输出 `repeat_keys` 在本地毫秒级零停顿连续执行（例如玩 2048 右下角蛇形聚拢策略：首次先 `click` 棋盘聚焦，紧跟 `{"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft"],"max_rounds":35,"interval_ms":38,"stop_texts":["Game Over","You win","2048"]}`——**注意：严禁把破坏底行大数阵型的反方向键 `ArrowUp` 放入盲按 `fallback_keys`**，只放安全的 `["ArrowLeft"]`！）；
-   - **遇险救场段**：当上一轮历史提示 `reason=stall_yield_for_planner`（说明下、右、左三个安全方向均已锁死）或某段 35 轮巡航完成时，请仔细观察当前棋盘数字分布走出精确救场组合（若必须按 1 次 `ArrowUp` 解锁，**必须在同一轮紧跟 `ArrowDown` + `ArrowRight` 立即将最大数重新锁回右下角**，修好阵型后即可在同一轮或下一轮继续接下一段 `repeat_keys` 高速冲分，直至合出 2048 或出现 Game Over 弹窗）；
+3. 极速批处理、双核协同零停顿循环与算式直输：只要所有目标控件都在当前画面/AX 树中已明确可见（例如多步表单、点击输入框+输入+提交），尽量在单轮 actions 中一次性输出全部连续动作以将模型往返降至最少；当遇到 **2048 等方向键游戏、长列表连续翻页、批量按键清理** 等高频连续按键任务时：
+   - **一键启动本地智能连续执行**：玩 2048 时，若当前正停在上一局残留的 `Game Over!` 弹窗上，先点击 1 次 `Play Again` 开启本局（否则先 `click` 棋盘聚焦），同一轮紧跟 `{"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft"],"max_rounds":40,"interval_ms":85,"stop_texts":["Game Over","You win","2048"]}`（本地内置实时 AX 4×4 网格 Expectimax 求解引擎会自动接管，毫秒级连续算步走完一整局直至合出 2048 或终局！）；
+   - **【单局结束立停铁律】**：一旦历史记录显示 `repeat_keys` 已因 `reason=stop_text:2048`、`reason=stop_text:you win`、`reason=stop_text:game over`、`reason=game_over` 或 `reason=no_more_moves` 结束（即本局已完结），下一轮**必须立即输出 `done` 汇报本局最终得分与最大合成方块，绝对禁止擅自点击 `Play Again` / `Try Again` 重开新一局**（除非用户原始指令明确要求“输了自动重开直到合出2048”）！同时严禁在未触发 `stall_yield_for_planner` 时无故手动穿插 `ArrowUp`；
    - 在计算器（Calculator）中，优先直接输出 1 条 {"type":"type_text","text":"1237*4565=","submit":false}（注意 text 末尾已含 = 时 submit 必须设为 false，否则额外回车会触发计算器重复运算！）；当本轮未附带截图（富 AX 纯文本极速通道）时，AX 控件列表已完整反映当前窗口所有按键与显示屏数值，请直接依据 AX 树规划动作或读取结果输出 done。
 4. 严禁抢跑猜测结果：当任务要求读取计算结果、查询信息或确认发送成功时，绝对不要把 done 与尚未执行的 click/type_text/press_key 混在同一轮 actions 中，必须先执行动作，在下一轮亲眼看到最新画面上的真实结果后再输出 done。
 5. 若当前画面上已经真实显示了满足任务要求的最终结果，再输出 done。

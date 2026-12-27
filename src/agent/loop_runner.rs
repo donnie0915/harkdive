@@ -1350,9 +1350,19 @@ pub async fn run_loop(
                 needs_planner_rescue = logs
                     .iter()
                     .any(|l| l.resolved.contains("reason=stall_yield_for_planner"));
+                let game_or_loop_finished = logs.iter().any(|l| {
+                    l.resolved.contains("reason=stop_text:")
+                        || l.resolved.contains("reason=game_over")
+                        || l.resolved.contains("reason=no_more_moves")
+                });
                 if needs_planner_rescue {
                     history_lines.push(format!(
-                        "第 {step} 步: {} [双核协同提示：安全方向均已锁死，已暂停盲按并切换思考 Agent 救场——请观察当前盘面数字分布走出解围步（若需按 ArrowUp 解锁，同轮必须紧跟 ArrowDown+ArrowRight 将大数字拉回角落），修好阵型后可继续下一段 repeat_keys]",
+                        "第 {step} 步: {} [双核协同提示：安全方向均已锁死，已暂停盲按并切换思考 Agent 救场——请观察当前盘面数字分布走出解围步，修好阵型后可继续下一段 repeat_keys]",
+                        summary.join("; ")
+                    ));
+                } else if game_or_loop_finished {
+                    history_lines.push(format!(
+                        "第 {step} 步: {} [系统完成提示：本轮高频循环已达成目标或单局结束，除非用户原始任务明确要求重开下一局，否则本轮必须立即输出 done 汇报当前最终结果，严禁擅自点击 Play Again 重开！]",
                         summary.join("; ")
                     ));
                 } else {

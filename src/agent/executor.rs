@@ -857,9 +857,22 @@ where
     let yield_to_planner_on_stall = has_withheld_arrow_direction(keys, fallback_keys);
 
     let init_elems = probe_elements();
+    if crate::agent::grid_2048::should_use_2048_grid_solver(keys, stop_texts, &init_elems) {
+        return run_smart_2048_grid_loop(
+            input,
+            max_rounds,
+            gap_ms,
+            &stop_lows,
+            human_mode,
+            init_elems,
+            probe_elements,
+        );
+    }
+
     let (init_labels_vec, mut prev_fp) = extract_content_labels_and_fingerprint(&init_elems);
     let has_ax = !prev_fp.is_empty();
-    let initial_labels: std::collections::HashSet<String> = init_labels_vec.into_iter().collect();
+    let mut initial_labels: std::collections::HashSet<String> =
+        init_labels_vec.into_iter().collect();
 
     let mut executed_rounds = 0u32;
     let mut total_keys = 0u32;
@@ -891,6 +904,8 @@ where
             stop_reason = format!("stop_text:{hit}");
             break 'outer;
         }
+        let curr_set: std::collections::HashSet<&String> = curr_labels.iter().collect();
+        initial_labels.retain(|l| curr_set.contains(l));
 
         if has_ax && !curr_fp.is_empty() {
             if curr_fp != prev_fp {
@@ -953,6 +968,149 @@ where
 
     Ok(format!(
         "repeat_keys rounds={executed_rounds} total_keys={total_keys} reason={stop_reason}"
+    ))
+}
+
+fn run_smart_2048_grid_loop<F>(
+    input: &dyn InputController,
+    max_rounds: u32,
+    gap_ms: u64,
+    stop_lows: &[String],
+    human_mode: bool,
+    init_elems: Vec<UiElement>,
+    mut probe_elements: F,
+) -> Result<String, HarkError>
+where
+    F: FnMut() -> Vec<UiElement>,
+{
+    use crate::agent::grid_2048::{ranked_2048_moves, Grid4x4Tracker, GridDir};
+
+    let step_budget = ((max_rounds as usize) * 35).clamp(800, 2600);
+    let step_wait_ms = if gap_ms == 0 {
+        0
+    } else if human_mode {
+        gap_ms.max(115)
+    } else {
+        gap_ms.max(82)
+    };
+    let target_tile: Option<u32> = if stop_lows.iter().any(|s| s == "4096") {
+        Some(4096)
+    } else if stop_lows.iter().any(|s| s == "2048") {
+        Some(2048)
+    } else {
+        None
+    };
+
+    let (init_labels_vec, _) = extract_content_labels_and_fingerprint(&init_elems);
+    let mut initial_labels: std::collections::HashSet<String> =
+        init_labels_vec.into_iter().collect();
+
+    let mut tracker = Grid4x4Tracker::default();
+    let mut curr_elems = init_elems;
+    let mut last_dir: Option<GridDir> = None;
+    let mut total_keys = 0u32;
+    let mut best_tile = 0u32;
+    let mut stop_reason = "max_rounds_reached".to_string();
+    let mut blind_retries = 0u32;
+
+    for step_idx in 0..step_budget {
+        let (curr_labels, _) = extract_content_labels_and_fingerprint(&curr_elems);
+        if step_idx > 0 {
+            if let Some(hit) = check_new_stop_text_hit(&curr_labels, &initial_labels, stop_lows) {
+                stop_reason = format!("stop_text:{hit}");
+                break;
+            }
+            let curr_set: std::collections::HashSet<&String> = curr_labels.iter().collect();
+            initial_labels.retain(|l| curr_set.contains(l));
+        }
+
+        let Some((grid, max_tile)) = tracker.extract(&curr_elems, last_dir) else {
+            blind_retries += 1;
+            if blind_retries > 2 {
+                stop_reason = "game_over".to_string();
+                break;
+            }
+            if step_wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(step_wait_ms));
+            }
+            curr_elems = probe_elements();
+            continue;
+        };
+        blind_retries = 0;
+        if max_tile > best_tile {
+            best_tile = max_tile;
+        }
+        if let Some(goal) = target_tile {
+            if best_tile >= goal {
+                stop_reason = format!("stop_text:{goal}");
+                break;
+            }
+        }
+
+        let ranked = ranked_2048_moves(&grid);
+        if ranked.is_empty() {
+            stop_reason = "game_over".to_string();
+            break;
+        }
+
+        let mut moved = false;
+        for cand_dir in ranked {
+            let key_str = cand_dir.key_name().to_string();
+            input.press_key(std::slice::from_ref(&key_str), human_mode)?;
+            total_keys += 1;
+            last_dir = Some(cand_dir);
+            if step_wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(step_wait_ms));
+            }
+
+            let next_elems = probe_elements();
+            let (next_labels, _) = extract_content_labels_and_fingerprint(&next_elems);
+            if let Some(hit) = check_new_stop_text_hit(&next_labels, &initial_labels, stop_lows) {
+                stop_reason = format!("stop_text:{hit}");
+                return Ok(format!(
+                    "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
+                ));
+            }
+
+            if let Some((mut next_grid, next_max)) = tracker.extract(&next_elems, last_dir) {
+                if next_grid == grid && step_wait_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(55));
+                    let retry_elems = probe_elements();
+                    if let Some((rg, rm)) = tracker.extract(&retry_elems, last_dir) {
+                        next_grid = rg;
+                        if rm > best_tile {
+                            best_tile = rm;
+                        }
+                        curr_elems = retry_elems;
+                    } else {
+                        curr_elems = next_elems;
+                    }
+                } else {
+                    if next_max > best_tile {
+                        best_tile = next_max;
+                    }
+                    curr_elems = next_elems;
+                }
+
+                if next_grid != grid {
+                    moved = true;
+                    break;
+                }
+            } else {
+                return Ok(format!(
+                    "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason=game_over"
+                ));
+            }
+        }
+
+        if !moved {
+            stop_reason = "game_over".to_string();
+            break;
+        }
+    }
+
+    Ok(format!(
+        "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
     ))
 }
 
@@ -1386,12 +1544,12 @@ mod tests {
         };
 
         let frames = vec![
-            vec![mk_el("2048 Game", 500.0), mk_el("4", 370.0)],
-            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 450.0)],
-            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 450.0)],
-            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("8", 370.0)],
-            vec![mk_el("2048 Game", 500.0), mk_el("Score: 2048", 500.0), mk_el("16", 370.0)],
-            vec![mk_el("2048 Game", 500.0), mk_el("Score: 4096", 500.0), mk_el("2048", 610.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Item 3", 370.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 5", 450.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 5", 450.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 5", 370.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 7", 370.0)],
+            vec![mk_el("List Header", 500.0), mk_el("Total: 1999", 500.0), mk_el("999", 610.0)],
         ];
         let mut cursor = 0usize;
         let rec = RecordKeys(Mutex::new(Vec::new()));
@@ -1401,7 +1559,7 @@ mod tests {
             &["ArrowLeft".to_string(), "ArrowUp".to_string()],
             20,
             0,
-            &["2048".to_string(), "Game Over".to_string()],
+            &["999".to_string(), "End of list".to_string()],
             false,
             || {
                 let idx = cursor.min(frames.len() - 1);
@@ -1411,7 +1569,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(summary.contains("reason=stop_text:2048"), "summary={summary}");
+        assert!(summary.contains("reason=stop_text:999"), "summary={summary}");
         let pressed = rec.0.lock().unwrap().clone();
         assert_eq!(
             pressed,
