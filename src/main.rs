@@ -143,6 +143,12 @@ enum Commands {
         /// 指定 Fast-First 快速 Provider 名称（解析失败/停滞自动升级主 Provider）
         #[arg(long)]
         fast_provider: Option<String>,
+        /// 启用「思考 Agent + 执行 Agent」双核协同（即使指定了 --provider/--model 也挂载 fast_provider 跑腿）
+        #[arg(long, conflicts_with = "no_fast")]
+        dual_agent: bool,
+        /// 强制单核模式（禁用 fast_provider，全程仅使用主模型）
+        #[arg(long, conflicts_with = "dual_agent")]
+        no_fast: bool,
         /// 临时覆盖主 Provider 模型名
         #[arg(long)]
         model: Option<String>,
@@ -1859,6 +1865,8 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             screen,
             provider,
             fast_provider,
+            dual_agent,
+            no_fast,
             model,
             effort,
             max_steps,
@@ -1883,10 +1891,13 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             };
             let secrets = cfg.all_secrets();
 
-            // 同一轮 run 内主/快两档 Provider 各自共享任务级会话，跨任务严格隔离
+            // 同一轮 run 内主/快两档 Provider 各自拥有独立任务级会话，跨任务与主快之间严格隔离
             let task_thread_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let fast_task_thread_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let mut used_warm_codex = false;
             let task_agy_session: Arc<Mutex<AgyTaskSession>> =
+                Arc::new(Mutex::new(AgyTaskSession::default()));
+            let fast_task_agy_session: Arc<Mutex<AgyTaskSession>> =
                 Arc::new(Mutex::new(AgyTaskSession::default()));
             let mut used_warm_agy = false;
 
@@ -2010,8 +2021,12 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
             // 若用户显式用 --provider / --model / --effort 指定了特定模型且未显式指定 --fast-provider，
             // 则尊重用户选择不自动套用全局 default fast_provider，避免 Fast-First 劫持显式指定模型。
             let explicit_fast = fast_provider.is_some();
-            let fast_name = if explicit_fast {
+            let fast_name = if no_fast {
+                None
+            } else if explicit_fast {
                 fast_provider.as_deref()
+            } else if dual_agent {
+                cfg.fast_provider.as_deref()
             } else if provider
                 .as_deref()
                 .map(|p| p != cfg.default_provider)
@@ -2078,7 +2093,7 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                                         fcfg,
                                         None,
                                         Arc::clone(runtime.codex_pool.as_ref().unwrap()),
-                                        Arc::clone(&task_thread_id),
+                                        Arc::clone(&fast_task_thread_id),
                                         secrets.clone(),
                                     )))
                                 }
@@ -2089,7 +2104,7 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                                         fcfg,
                                         None,
                                         Arc::clone(runtime.agy_pool.as_ref().unwrap()),
-                                        Arc::clone(&task_agy_session),
+                                        Arc::clone(&fast_task_agy_session),
                                         secrets.clone(),
                                     )))
                                 }

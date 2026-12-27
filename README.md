@@ -24,7 +24,7 @@ Download the prebuilt package for your system from [**GitHub Releases**](https:/
 
 ### macOS (Apple Silicon, macOS 14+)
 
-1. Download **`HarkDive-v0.4.3-macos-arm64.dmg`** (or `.zip`).
+1. Download **`HarkDive-v0.5.0-macos-arm64.dmg`** (or `.zip`).
 2. Mount or extract the archive, then run the installer in Terminal:
    ```bash
    bash "Install HarkDive.command"
@@ -34,7 +34,7 @@ Download the prebuilt package for your system from [**GitHub Releases**](https:/
 
 ### Windows (x64, Windows 10 / 11)
 
-1. Download **`HarkDive-v0.4.3-windows-x64.zip`** and extract it.
+1. Download **`HarkDive-v0.5.0-windows-x64.zip`** and extract it.
 2. Run the installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Install-HarkDive.ps1

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.4.3)"
+        description: "Release version tag (e.g. v0.5.0)"
         required: false
         default: ""
 
@@ -46,7 +46,7 @@ jobs:
       - name: Package Windows x64 zip
         shell: pwsh
         run: |
-          $version = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } elseif ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.4.3" }
+          $version = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } elseif ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.5.0" }
           $stage = "dist\HarkDive-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\harkdive.exe" "$stage\harkdive.exe"
@@ -104,7 +104,7 @@ jobs:
             if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
               VERSION="${GITHUB_REF_NAME}"
             else
-              VERSION="v0.4.3"
+              VERSION="v0.5.0"
             fi
           fi
           STAGE="dist/HarkDive-${VERSION}-macos-arm64"

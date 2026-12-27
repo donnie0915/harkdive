@@ -78,7 +78,7 @@ pub fn build_system_prompt() -> String {
 - {"type":"drag","from":{"norm":[100,100]},"to":{"norm":[400,400]}}
 - {"type":"type_text","text":"你好，这是测试内容","submit":true}
 - {"type":"press_key","keys":["cmd","v"]}
-- {"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft","ArrowUp"],"max_rounds":150,"interval_ms":42,"stop_texts":["Game Over","You win","2048"]}
+- {"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft"],"max_rounds":35,"interval_ms":38,"stop_texts":["Game Over","You win","2048"]}
 - {"type":"scroll","target":{"norm":[500,500]},"dx":0,"dy":-300}
 - {"type":"wait","ms":400}
 - {"type":"done","answer":"任务已完成的结果摘要"}
@@ -87,7 +87,10 @@ pub fn build_system_prompt() -> String {
 规则：
 1. 若 AX 控件列表中有目标，优先用 {"ref":"@eN"} 定位，准确率最高；否则使用截图上的归一化坐标 {"norm":[x,y]}。当截图带有 100..900 坐标参考网格时，请直接参照网格刻度估算精准的 {"norm":[x,y]} 坐标。注意：截图上的深灰编号角标（e1, e2...）与中性细虚线框仅为系统叠加的定位辅助标记，不代表控件本身颜色；当任务按颜色区分目标（如“红色root”标签页、彩色边框或状态按钮）时，请严格观察控件自身的原始边框或背景颜色。
 2. 涉及敏感操作或特定聊天窗口时，先发 assert_window 断言窗口标题。
-3. 极速批处理、高频零停顿循环与算式直输：只要所有目标控件都在当前画面/AX 树中已明确可见（例如多步表单、点击输入框+输入+提交），尽量在单轮 actions 中一次性输出全部连续动作以将模型往返降至最少；当遇到 **2048 等方向键游戏、长列表连续按键翻页、批量按键清理** 等需要高频连续按键的任务时，严禁每按 1~2 下就停下来请求下一轮，必须直接输出 `repeat_keys` 在本地毫秒级零停顿连续跑完（例如玩 2048：同轮先 `click` 棋盘中心确保聚焦，紧跟 `{"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft","ArrowUp"],"max_rounds":150,"interval_ms":42,"stop_texts":["Game Over","You win","2048"]}`，本地会自动高速聚拢合并、遇僵局自动按 fallback_keys 破局、合出目标或终局自动立停；小批量连招也可单条 `{"type":"press_key","keys":["ArrowDown","ArrowRight","ArrowDown","ArrowRight"]}` 一次连发多键）；在计算器（Calculator）中，优先直接输出 1 条 {"type":"type_text","text":"1237*4565=","submit":false}（注意 text 末尾已含 = 时 submit 必须设为 false，否则额外回车会触发计算器重复运算！）；当本轮未附带截图（富 AX 纯文本极速通道）时，AX 控件列表已完整反映当前窗口所有按键与显示屏数值，请直接依据 AX 树规划动作或读取结果输出 done。
+3. 极速批处理、双核协同零停顿循环与算式直输：只要所有目标控件都在当前画面/AX 树中已明确可见（例如多步表单、点击输入框+输入+提交），尽量在单轮 actions 中一次性输出全部连续动作以将模型往返降至最少；当遇到 **2048 等方向键游戏、长列表连续翻页、批量按键清理** 等高频连续按键任务时，采用 **「分段高速巡航 + 遇险大脑救场」** 策略：
+   - **高速巡航段**：输出 `repeat_keys` 在本地毫秒级零停顿连续执行（例如玩 2048 右下角蛇形聚拢策略：首次先 `click` 棋盘聚焦，紧跟 `{"type":"repeat_keys","keys":["ArrowDown","ArrowRight"],"fallback_keys":["ArrowLeft"],"max_rounds":35,"interval_ms":38,"stop_texts":["Game Over","You win","2048"]}`——**注意：严禁把破坏底行大数阵型的反方向键 `ArrowUp` 放入盲按 `fallback_keys`**，只放安全的 `["ArrowLeft"]`！）；
+   - **遇险救场段**：当上一轮历史提示 `reason=stall_yield_for_planner`（说明下、右、左三个安全方向均已锁死）或某段 35 轮巡航完成时，请仔细观察当前棋盘数字分布走出精确救场组合（若必须按 1 次 `ArrowUp` 解锁，**必须在同一轮紧跟 `ArrowDown` + `ArrowRight` 立即将最大数重新锁回右下角**，修好阵型后即可在同一轮或下一轮继续接下一段 `repeat_keys` 高速冲分，直至合出 2048 或出现 Game Over 弹窗）；
+   - 在计算器（Calculator）中，优先直接输出 1 条 {"type":"type_text","text":"1237*4565=","submit":false}（注意 text 末尾已含 = 时 submit 必须设为 false，否则额外回车会触发计算器重复运算！）；当本轮未附带截图（富 AX 纯文本极速通道）时，AX 控件列表已完整反映当前窗口所有按键与显示屏数值，请直接依据 AX 树规划动作或读取结果输出 done。
 4. 严禁抢跑猜测结果：当任务要求读取计算结果、查询信息或确认发送成功时，绝对不要把 done 与尚未执行的 click/type_text/press_key 混在同一轮 actions 中，必须先执行动作，在下一轮亲眼看到最新画面上的真实结果后再输出 done。
 5. 若当前画面上已经真实显示了满足任务要求的最终结果，再输出 done。
 6. 跨应用深度回溯、附件采集与终端贴图铁律：
@@ -411,9 +414,34 @@ impl ProviderRouter {
         last_parse_failed: bool,
         consecutive_stagnant_steps: usize,
     ) -> (&Arc<dyn ModelProvider>, &'static str) {
+        self.select_dual_agent(
+            task,
+            app_filter,
+            step,
+            last_parse_failed,
+            consecutive_stagnant_steps,
+            false,
+        )
+    }
+
+    pub fn select_dual_agent(
+        &self,
+        task: &str,
+        app_filter: Option<&str>,
+        step: usize,
+        last_parse_failed: bool,
+        consecutive_stagnant_steps: usize,
+        needs_planner_rescue: bool,
+    ) -> (&Arc<dyn ModelProvider>, &'static str) {
         let Some(ref fast) = self.fast else {
             return (&self.primary, "primary_only");
         };
+        if fast.name() == self.primary.name() && fast.model() == self.primary.model() {
+            return (&self.primary, "primary_only");
+        }
+        if needs_planner_rescue {
+            return (&self.primary, "planner_rescue");
+        }
         if last_parse_failed {
             return (&self.primary, "parse_failure_escalation");
         }
@@ -421,7 +449,10 @@ impl ProviderRouter {
             return (&self.primary, "stagnant_escalation");
         }
         if is_complex_task(task, app_filter) {
-            return (&self.primary, "complex_task_primary");
+            if step <= 1 {
+                return (&self.primary, "complex_task_primary");
+            }
+            return (fast, "actor_execute");
         }
         if step <= 1 {
             return (fast, "fast_first");
@@ -429,7 +460,6 @@ impl ProviderRouter {
         (fast, "fast_continue")
     }
 
-    /// 路由并执行单轮推理，返回 `(provider_name, model_name, route_reason, Result<ModelResponse, HarkError>)`。
     pub async fn complete_step(
         &self,
         task: &str,
@@ -439,12 +469,35 @@ impl ProviderRouter {
         consecutive_stagnant_steps: usize,
         req: &ModelRequest,
     ) -> (String, String, &'static str, Result<ModelResponse, HarkError>) {
-        let (provider, route_reason) = self.select_for_task(
+        self.complete_step_dual(
             task,
             app_filter,
             step,
             last_parse_failed,
             consecutive_stagnant_steps,
+            false,
+            req,
+        )
+        .await
+    }
+
+    pub async fn complete_step_dual(
+        &self,
+        task: &str,
+        app_filter: Option<&str>,
+        step: usize,
+        last_parse_failed: bool,
+        consecutive_stagnant_steps: usize,
+        needs_planner_rescue: bool,
+        req: &ModelRequest,
+    ) -> (String, String, &'static str, Result<ModelResponse, HarkError>) {
+        let (provider, route_reason) = self.select_dual_agent(
+            task,
+            app_filter,
+            step,
+            last_parse_failed,
+            consecutive_stagnant_steps,
+            needs_planner_rescue,
         );
         let provider_name = provider.name().to_string();
         let model_name = provider.model().to_string();
@@ -595,5 +648,13 @@ mod tests {
         let (p_complex, r_complex) = router.select_for_task(complex, None, 1, false, 0);
         assert_eq!(p_complex.name(), "smart");
         assert_eq!(r_complex, "complex_task_primary");
+
+        let (p_complex_s2, r_complex_s2) = router.select_dual_agent(complex, None, 2, false, 0, false);
+        assert_eq!(p_complex_s2.name(), "fast");
+        assert_eq!(r_complex_s2, "actor_execute");
+
+        let (p_rescue, r_rescue) = router.select_dual_agent("玩2048", None, 2, false, 0, true);
+        assert_eq!(p_rescue.name(), "smart");
+        assert_eq!(r_rescue, "planner_rescue");
     }
 }

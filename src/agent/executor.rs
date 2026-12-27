@@ -809,9 +809,33 @@ fn check_new_stop_text_hit(
     None
 }
 
+fn classify_arrow_dir(token: &str) -> Option<u8> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "up" | "arrowup" | "arrow_up" | "arrow-up" => Some(0b0001),
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" => Some(0b0010),
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" => Some(0b0100),
+        "right" | "arrowright" | "arrow_right" | "arrow-right" => Some(0b1000),
+        _ => None,
+    }
+}
+
+/// 纯函数：判断 `keys + fallback_keys` 是否使用了方向键但刻意保留了未授权的危险方向（如 2048 保留 `ArrowUp`）。
+pub fn has_withheld_arrow_direction(keys: &[String], fallback_keys: &[String]) -> bool {
+    let mut mask = 0u8;
+    for tok in crate::platform::input::expand_key_tokens(keys)
+        .into_iter()
+        .chain(crate::platform::input::expand_key_tokens(fallback_keys))
+    {
+        if let Some(bit) = classify_arrow_dir(&tok) {
+            mask |= bit;
+        }
+    }
+    mask != 0 && mask != 0b1111
+}
+
 /// 本地零模型自适应高频循环执行器：
 /// 连续敲击 `keys` 序列，结合窗口 AX 状态探针自动识别僵局触发 `fallback_keys` 破局，
-/// 并在命中新增 `stop_texts` 或全方向无变化时立即停止。
+/// 并在安全方向全部锁死时自动中断交回思考 Agent 救场（`stall_yield_for_planner`），或命中新增 `stop_texts` 立停。
 pub fn run_repeat_keys_with_probe<F>(
     input: &dyn InputController,
     keys: &[String],
@@ -830,6 +854,7 @@ where
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let yield_to_planner_on_stall = has_withheld_arrow_direction(keys, fallback_keys);
 
     let init_elems = probe_elements();
     let (init_labels_vec, mut prev_fp) = extract_content_labels_and_fingerprint(&init_elems);
@@ -840,8 +865,9 @@ where
     let mut total_keys = 0u32;
     let mut stalled_rounds = 0u32;
     let mut stop_reason = "max_rounds_reached".to_string();
+    let sample_stride = if gap_ms > 0 { 2u32 } else { 1u32 };
 
-    'outer: for _ in 0..max_rounds {
+    'outer: for round_idx in 0..max_rounds {
         for k in keys {
             input.press_key(std::slice::from_ref(k), human_mode)?;
             total_keys += 1;
@@ -852,6 +878,10 @@ where
         executed_rounds += 1;
 
         if !has_ax && stop_lows.is_empty() {
+            continue;
+        }
+        let is_last_round = round_idx + 1 == max_rounds;
+        if sample_stride > 1 && stalled_rounds == 0 && !is_last_round && (executed_rounds % sample_stride != 0) {
             continue;
         }
 
@@ -908,6 +938,10 @@ where
             }
 
             if !broke_stall {
+                if yield_to_planner_on_stall {
+                    stop_reason = "stall_yield_for_planner".to_string();
+                    break 'outer;
+                }
                 stalled_rounds += 1;
                 if !fallback_keys.is_empty() || stalled_rounds >= 2 {
                     stop_reason = "no_more_moves".to_string();
@@ -1388,5 +1422,20 @@ mod tests {
                 "ArrowDown", "ArrowRight",
             ]
         );
+
+        let rec_stall = RecordKeys(Mutex::new(Vec::new()));
+        let frozen_board = vec![mk_el("2048 Game", 500.0), mk_el("256", 610.0)];
+        let yield_summary = run_repeat_keys_with_probe(
+            &rec_stall,
+            &["ArrowDown".to_string(), "ArrowRight".to_string()],
+            &["ArrowLeft".to_string()],
+            30,
+            0,
+            &["Game Over".to_string()],
+            false,
+            || frozen_board.clone(),
+        )
+        .unwrap();
+        assert!(yield_summary.contains("reason=stall_yield_for_planner"));
     }
 }

@@ -16,6 +16,7 @@
   const attachmentsBar = document.getElementById("attachments-bar");
   const modeFastBtn = document.getElementById("mode-fast");
   const modeHumanBtn = document.getElementById("mode-human");
+  const dualAgentBtn = document.getElementById("dual-agent-btn");
   const providerSelect = document.getElementById("provider-select");
   const effortSelect = document.getElementById("effort-select");
   const sendBtn = document.getElementById("send-btn");
@@ -51,6 +52,7 @@
   let isComposing = false;
   let prefs = loadPrefs();
   let humanMode = Boolean(prefs.humanMode);
+  let dualAgent = prefs.dualAgent !== false;
   let preferredModelId =
     typeof prefs.modelSelectionId === "string"
       ? prefs.modelSelectionId
@@ -89,6 +91,7 @@
         PREFS_KEY,
         JSON.stringify({
           humanMode,
+          dualAgent,
           modelSelectionId: preferredModelId,
           effort: preferredEffort
         })
@@ -105,6 +108,9 @@
     } else {
       modeFastBtn.classList.add("active");
       modeHumanBtn.classList.remove("active");
+    }
+    if (dualAgentBtn) {
+      dualAgentBtn.classList.toggle("active", Boolean(dualAgent));
     }
   }
 
@@ -751,6 +757,7 @@
         provider,
         model,
         effort,
+        dualAgent,
         human: humanMode,
         dryRun: false
       });
@@ -763,13 +770,14 @@
           : "0.0";
       let modelLabel = "";
       if (res && Array.isArray(res.steps) && res.steps.length > 0) {
-        for (let i = res.steps.length - 1; i >= 0; i--) {
+        const usedModels = [];
+        for (let i = 0; i < res.steps.length; i++) {
           const m = res.steps[i] && res.steps[i].model ? String(res.steps[i].model).trim() : "";
-          if (m) {
-            modelLabel = m;
-            break;
+          if (m && !usedModels.includes(m)) {
+            usedModels.push(m);
           }
         }
+        modelLabel = usedModels.join(" + ");
       }
       const modelSuffix = modelLabel ? ` · ${modelLabel}` : "";
       let tokSuffix = "";
@@ -1009,6 +1017,14 @@
     applyModeButtons();
     savePrefs();
   });
+
+  if (dualAgentBtn) {
+    dualAgentBtn.addEventListener("click", () => {
+      dualAgent = !dualAgent;
+      applyModeButtons();
+      savePrefs();
+    });
+  }
 
   providerSelect.addEventListener("change", () => {
     preferredModelId = providerSelect.value || "";

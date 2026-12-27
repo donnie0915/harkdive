@@ -457,6 +457,30 @@ pub fn build_run_args(
     dry_run: bool,
     trace_dir: Option<&Path>,
 ) -> Vec<String> {
+    build_run_args_with_dual(
+        task,
+        app,
+        provider,
+        model,
+        effort,
+        None,
+        human,
+        dry_run,
+        trace_dir,
+    )
+}
+
+pub fn build_run_args_with_dual(
+    task: &str,
+    app: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    dual_agent: Option<bool>,
+    human: bool,
+    dry_run: bool,
+    trace_dir: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--json".to_string(),
@@ -478,6 +502,11 @@ pub fn build_run_args(
     if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--effort".to_string());
         args.push(e.to_string());
+    }
+    match dual_agent {
+        Some(true) => args.push("--dual-agent".to_string()),
+        Some(false) => args.push("--no-fast".to_string()),
+        None => {}
     }
     args.push(if human { "--human" } else { "--instant" }.to_string());
     if dry_run {
@@ -637,6 +666,7 @@ async fn run_task(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    dual_agent: Option<bool>,
     human: bool,
     dry_run: bool,
 ) -> Result<Value, String> {
@@ -648,12 +678,13 @@ async fn run_task(
     } else {
         prepare_run_trace_dir(&resolve_traces_root(), KEEP_LAST_TRACES)
     };
-    let args = build_run_args(
+    let args = build_run_args_with_dual(
         &task,
         app.as_deref(),
         provider.as_deref(),
         model.as_deref(),
         effort.as_deref(),
+        dual_agent,
         human,
         dry_run,
         trace_dir.as_deref(),

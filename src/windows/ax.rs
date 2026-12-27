@@ -13,8 +13,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
@@ -320,9 +320,127 @@ pub fn assert_window_title(app_filter: Option<&str>, substr: &str) -> Result<Win
 }
 
 /// 零截屏极速读取当前目标窗口（或前台窗口）的 UIA 控件列表（供 `repeat_keys` 毫秒级状态监测使用）。
+/// 若窗口内含有浏览器网页正文 `Document` 节点，自动剪枝跳过标签栏/工具栏直达正文。
 pub fn quick_window_elements(app_filter: Option<&str>) -> Vec<UiElement> {
     let Some(win) = state::find_target_window(app_filter) else {
         return Vec::new();
     };
+    state::ensure_dpi_aware();
+    init_com_for_thread();
+
+    let automation: IUIAutomation = unsafe {
+        match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => return Vec::new(),
+        }
+    };
+    let hwnd = HWND(win.id as usize as *mut std::ffi::c_void);
+    let Ok(win_root) = (unsafe { automation.ElementFromHandle(hwnd) }) else {
+        return Vec::new();
+    };
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return Vec::new();
+    };
+
+    // 浅层查找网页正文 Document 节点，跳过 Tab / ToolBar
+    let mut doc_root: Option<IUIAutomationElement> = None;
+    let mut search_q: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    search_q.push_back((win_root.clone(), 0));
+    let mut checked = 0usize;
+    while let Some((node, d)) = search_q.pop_front() {
+        if checked >= 64 {
+            break;
+        }
+        checked += 1;
+        let ct = unsafe { node.CurrentControlType().map(|c| c.0).unwrap_or(-1) };
+        if ct == UIA_DocumentControlTypeId.0 {
+            doc_root = Some(node);
+            break;
+        }
+        if d >= 6 || ct == UIA_TabControlTypeId.0 || ct == UIA_ToolBarControlTypeId.0 {
+            continue;
+        }
+        unsafe {
+            let mut c_opt = walker.GetFirstChildElement(&node).ok();
+            let mut count = 0;
+            while let Some(c) = c_opt {
+                if count >= 24 {
+                    break;
+                }
+                count += 1;
+                let next = walker.GetNextSiblingElement(&c).ok();
+                search_q.push_back((c, d + 1));
+                c_opt = next;
+            }
+        }
+    }
+
+    if let Some(doc) = doc_root {
+        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+        queue.push_back((doc, 1));
+        let mut elements = Vec::new();
+        let mut visited = 0usize;
+        while let Some((node, depth)) = queue.pop_front() {
+            if elements.len() >= MAX_ELEMENTS || visited >= MAX_VISITED {
+                break;
+            }
+            visited += 1;
+            let (role_opt, bounds_opt, title, value) = unsafe {
+                let ct = node.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+                let role = uia_control_type_to_role(ct);
+                let rect = node.CurrentBoundingRectangle().ok().and_then(|r| {
+                    let w = (r.right - r.left) as f64;
+                    let h = (r.bottom - r.top) as f64;
+                    if w >= 2.0 && h >= 2.0 && w.is_finite() && h.is_finite() {
+                        Some(Rect::new(r.left as f64, r.top as f64, w, h))
+                    } else {
+                        None
+                    }
+                });
+                let name = node
+                    .CurrentName()
+                    .map(|b| clean_invisible_chars(&b.to_string()))
+                    .unwrap_or_default();
+                let val = if matches!(role, Some("AXTextField" | "AXTextArea" | "AXComboBox")) {
+                    read_value_pattern(&node)
+                } else {
+                    String::new()
+                };
+                (role, rect, name, val)
+            };
+            if let (Some(role), Some(bounds)) = (role_opt, bounds_opt) {
+                if win.bounds.intersect(&bounds).is_some() && (!title.is_empty() || !value.is_empty()) {
+                    let ref_id = format!("@e{}", elements.len() + 1);
+                    elements.push(UiElement {
+                        ref_id,
+                        role: role.to_string(),
+                        title: truncate_chars(&title, label_limit_for_role(role)),
+                        value: truncate_chars(&value, label_limit_for_role(role)),
+                        description: String::new(),
+                        bounds,
+                        norm_center: bounds.norm_center_in(&win.bounds),
+                        norm_bounds: bounds.norm_bounds_in(&win.bounds),
+                    });
+                }
+            }
+            if depth < 10 {
+                unsafe {
+                    let mut child_opt = walker.GetFirstChildElement(&node).ok();
+                    while let Some(child) = child_opt {
+                        if visited + queue.len() >= MAX_VISITED {
+                            break;
+                        }
+                        let next = walker.GetNextSiblingElement(&child).ok();
+                        queue.push_back((child, depth + 1));
+                        child_opt = next;
+                    }
+                }
+            }
+        }
+        if !elements.is_empty() {
+            return elements;
+        }
+    }
+
     extract_elements_for_window(Some(win.id), &win.bounds, 10)
 }

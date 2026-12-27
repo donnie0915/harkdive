@@ -987,6 +987,7 @@ pub async fn run_loop(
     let mut last_parse_failed = false;
     let mut parse_failures_in_row = 0usize;
     let mut action_errors_in_row = 0usize;
+    let mut needs_planner_rescue = false;
     let mut consecutive_stagnant_steps = 0usize;
     let mut last_action_sig: Option<String> = None;
     let mut repeated_action_streak = 0usize;
@@ -1112,12 +1113,13 @@ pub async fn run_loop(
         };
 
         let (provider_name, model_name, route_reason, model_res) = router
-            .complete_step(
+            .complete_step_dual(
                 &cfg.task,
                 cfg.app_filter.as_deref(),
                 step,
                 last_parse_failed,
                 consecutive_stagnant_steps,
+                needs_planner_rescue,
                 &req,
             )
             .await;
@@ -1345,7 +1347,17 @@ pub async fn run_loop(
                 }
 
                 let summary: Vec<String> = logs.iter().map(|l| l.resolved.clone()).collect();
-                history_lines.push(format!("第 {step} 步: {}", summary.join("; ")));
+                needs_planner_rescue = logs
+                    .iter()
+                    .any(|l| l.resolved.contains("reason=stall_yield_for_planner"));
+                if needs_planner_rescue {
+                    history_lines.push(format!(
+                        "第 {step} 步: {} [双核协同提示：安全方向均已锁死，已暂停盲按并切换思考 Agent 救场——请观察当前盘面数字分布走出解围步（若需按 ArrowUp 解锁，同轮必须紧跟 ArrowDown+ArrowRight 将大数字拉回角落），修好阵型后可继续下一段 repeat_keys]",
+                        summary.join("; ")
+                    ));
+                } else {
+                    history_lines.push(format!("第 {step} 步: {}", summary.join("; ")));
+                }
                 if history_lines.len() > 14 {
                     history_lines.remove(0);
                 }
