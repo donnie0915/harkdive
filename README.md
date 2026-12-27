@@ -6,15 +6,19 @@ A lightweight, **Skydive-like** desktop automation tool for **macOS and Windows*
 
 Open the floating input bar (or use the CLI / MCP), describe the task you want to perform, and HarkDive reads the screen to click controls, fill forms, and copy text, images, or files across applications.
 
-![HarkDive Demo](./docs/demo.gif)
+![HarkDive Calculator Demo](./docs/demo.gif)
 
-> HD Video (MP4): [Download / Watch](https://github.com/donnie0915/harkdive/releases/latest/download/harkdive-demo.mp4)
+> Calculator Demo (MP4): [Download / Watch](https://github.com/donnie0915/harkdive/releases/latest/download/harkdive-demo.mp4)
+
+![HarkDive 2048 Gameplay Demo](./docs/demo-2048.gif)
+
+> Playing 2048 to Win (MP4): [Download / Watch](https://github.com/donnie0915/harkdive/releases/latest/download/harkdive-2048-demo.mp4)
 
 ## Features
 
 - **Floating Input Bar**: Press `⌘⇧H` (macOS) or `Ctrl+Shift+H` (Windows) to open the input bar, paste screenshots or drag in files, and view step-by-step progress.
 - **UI + Vision Recognition**: Combines system accessibility controls with screenshots for reliable element targeting.
-- **Fast & Human Modes**: Supports instant execution as well as simulated mouse/keyboard motion. Moving the physical mouse or pressing `Esc` stops execution immediately.
+- **Fast, Human & Dual-Agent Modes**: Supports instant execution, simulated mouse/keyboard motion, and dual-model collaboration (one model plans and recovers, a fast model handles rapid actions). Moving the physical mouse or pressing `Esc` stops execution immediately.
 - **Flexible Model Support**: Automatically detects local `codex`, `claude`, and `agy` CLI sessions, or connects to OpenAI, Anthropic, and Gemini APIs.
 - **MCP Server**: Run `harkdive mcp` to expose desktop inspection and control tools to Claude Code, Codex, or Cursor.
 

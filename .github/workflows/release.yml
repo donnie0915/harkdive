@@ -14,6 +14,9 @@ on:
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   build-windows-x64:
     name: Build Windows x64
@@ -151,6 +154,9 @@ jobs:
         run: |
           if [[ -f docs/demo.mp4 ]]; then
             cp docs/demo.mp4 release-assets/harkdive-demo.mp4
+          fi
+          if [[ -f docs/demo-2048.mp4 ]]; then
+            cp docs/demo-2048.mp4 release-assets/harkdive-2048-demo.mp4
           fi
           cd release-assets
           sha256sum *.zip *.dmg > SHA256SUMS.txt
