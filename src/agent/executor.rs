@@ -645,7 +645,7 @@ where
                     if let Some(sub) = opts.assert_window {
                         window_checker(opts.app_filter, sub)?;
                     }
-                    let app_filter = opts.app_filter;
+                    let mut fast_probe = ax::FastWindowProbe::new(opts.app_filter);
                     run_repeat_keys_with_probe(
                         input,
                         keys,
@@ -654,7 +654,7 @@ where
                         gap_ms,
                         stop_texts,
                         opts.human_mode,
-                        || ax::quick_window_elements(app_filter),
+                        || fast_probe.read_elements(),
                     )?
                 };
                 logs.push(ActionLog {
@@ -986,13 +986,15 @@ where
     use crate::agent::grid_2048::{ranked_2048_moves, Grid4x4Tracker, GridDir};
 
     let step_budget = ((max_rounds as usize) * 35).clamp(800, 2600);
-    let step_wait_ms = if gap_ms == 0 {
+    let first_poll_ms = if gap_ms == 0 {
         0
     } else if human_mode {
-        gap_ms.max(115)
+        95
     } else {
-        gap_ms.max(82)
+        12
     };
+    let poll_interval_ms = 11u64;
+    let max_polls = if first_poll_ms == 0 { 1usize } else if human_mode { 3 } else { 8 };
     let target_tile: Option<u32> = if stop_lows.iter().any(|s| s == "4096") {
         Some(4096)
     } else if stop_lows.iter().any(|s| s == "2048") {
@@ -1030,8 +1032,8 @@ where
                 stop_reason = "game_over".to_string();
                 break;
             }
-            if step_wait_ms > 0 {
-                std::thread::sleep(Duration::from_millis(step_wait_ms));
+            if first_poll_ms > 0 {
+                std::thread::sleep(Duration::from_millis(35));
             }
             curr_elems = probe_elements();
             continue;
@@ -1053,50 +1055,68 @@ where
             break;
         }
 
+        let prev_sum: u32 = grid.iter().sum();
         let mut moved = false;
         for cand_dir in ranked {
             let key_str = cand_dir.key_name().to_string();
             input.press_key(std::slice::from_ref(&key_str), human_mode)?;
             total_keys += 1;
             last_dir = Some(cand_dir);
-            if step_wait_ms > 0 {
-                std::thread::sleep(Duration::from_millis(step_wait_ms));
+            if first_poll_ms > 0 {
+                std::thread::sleep(Duration::from_millis(first_poll_ms));
             }
 
-            let next_elems = probe_elements();
-            let (next_labels, _) = extract_content_labels_and_fingerprint(&next_elems);
-            if let Some(hit) = check_new_stop_text_hit(&next_labels, &initial_labels, stop_lows) {
-                stop_reason = format!("stop_text:{hit}");
-                return Ok(format!(
-                    "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
-                ));
-            }
+            let mut settled: Option<([u32; 16], u32, Vec<UiElement>)> = None;
+            let mut saw_tiles = false;
 
-            if let Some((mut next_grid, next_max)) = tracker.extract(&next_elems, last_dir) {
-                if next_grid == grid && step_wait_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(55));
-                    let retry_elems = probe_elements();
-                    if let Some((rg, rm)) = tracker.extract(&retry_elems, last_dir) {
-                        next_grid = rg;
-                        if rm > best_tile {
-                            best_tile = rm;
+            for poll_idx in 0..max_polls {
+                let next_elems = probe_elements();
+                let (next_labels, _) = extract_content_labels_and_fingerprint(&next_elems);
+                if let Some(hit) = check_new_stop_text_hit(&next_labels, &initial_labels, stop_lows)
+                {
+                    stop_reason = format!("stop_text:{hit}");
+                    return Ok(format!(
+                        "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
+                    ));
+                }
+
+                if let Some((next_grid, next_max, in_motion)) =
+                    tracker.extract_with_motion(&next_elems, last_dir)
+                {
+                    saw_tiles = true;
+                    if let Some(goal) = target_tile {
+                        if next_max >= goal {
+                            best_tile = best_tile.max(next_max);
+                            stop_reason = format!("stop_text:{goal}");
+                            return Ok(format!(
+                                "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
+                            ));
                         }
-                        curr_elems = retry_elems;
-                    } else {
-                        curr_elems = next_elems;
                     }
-                } else {
-                    if next_max > best_tile {
-                        best_tile = next_max;
+
+                    if !in_motion && next_grid != grid {
+                        let next_sum: u32 = next_grid.iter().sum();
+                        let sum_conserved = next_sum == prev_sum + 2 || next_sum == prev_sum + 4;
+                        settled = Some((next_grid, next_max, next_elems));
+                        if sum_conserved || first_poll_ms == 0 {
+                            break;
+                        }
                     }
-                    curr_elems = next_elems;
                 }
 
-                if next_grid != grid {
-                    moved = true;
-                    break;
+                if poll_idx + 1 < max_polls && first_poll_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(poll_interval_ms));
                 }
-            } else {
+            }
+
+            if let Some((_, next_max, next_elems)) = settled {
+                if next_max > best_tile {
+                    best_tile = next_max;
+                }
+                curr_elems = next_elems;
+                moved = true;
+                break;
+            } else if !saw_tiles {
                 return Ok(format!(
                     "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason=game_over"
                 ));

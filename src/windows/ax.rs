@@ -444,3 +444,156 @@ pub fn quick_window_elements(app_filter: Option<&str>) -> Vec<UiElement> {
 
     extract_elements_for_window(Some(win.id), &win.bounds, 10)
 }
+
+/// 会话级高速窗口探针（Windows UIA）：缓存目标窗口 `HWND` 与网页 `Document` 节点，减少循环内重复查找开销。
+pub struct FastWindowProbe {
+    app_filter: Option<String>,
+    doc_root: Option<IUIAutomationElement>,
+    walker: Option<windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
+    win_id: Option<u32>,
+    region: Rect,
+}
+
+impl FastWindowProbe {
+    pub fn new(app_filter: Option<&str>) -> Self {
+        let mut p = Self {
+            app_filter: app_filter.map(String::from),
+            doc_root: None,
+            walker: None,
+            win_id: None,
+            region: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        };
+        p.refresh_handle();
+        p
+    }
+
+    fn refresh_handle(&mut self) {
+        self.doc_root = None;
+        self.walker = None;
+        let Some(win) = state::find_target_window(self.app_filter.as_deref()) else {
+            return;
+        };
+        self.win_id = Some(win.id);
+        self.region = win.bounds;
+        state::ensure_dpi_aware();
+        init_com_for_thread();
+
+        let Ok(automation): Result<IUIAutomation, _> =
+            (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+        else {
+            return;
+        };
+        let hwnd = HWND(win.id as usize as *mut std::ffi::c_void);
+        let Ok(win_root) = (unsafe { automation.ElementFromHandle(hwnd) }) else {
+            return;
+        };
+        let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+            return;
+        };
+
+        let mut search_q: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+        search_q.push_back((win_root, 0));
+        let mut checked = 0usize;
+        while let Some((node, d)) = search_q.pop_front() {
+            if checked >= 64 {
+                break;
+            }
+            checked += 1;
+            let ct = unsafe { node.CurrentControlType().map(|c| c.0).unwrap_or(-1) };
+            if ct == UIA_DocumentControlTypeId.0 {
+                self.doc_root = Some(node);
+                break;
+            }
+            if d >= 6 || ct == UIA_TabControlTypeId.0 || ct == UIA_ToolBarControlTypeId.0 {
+                continue;
+            }
+            unsafe {
+                let mut c_opt = walker.GetFirstChildElement(&node).ok();
+                let mut count = 0;
+                while let Some(c) = c_opt {
+                    if count >= 24 {
+                        break;
+                    }
+                    count += 1;
+                    let next = walker.GetNextSiblingElement(&c).ok();
+                    search_q.push_back((c, d + 1));
+                    c_opt = next;
+                }
+            }
+        }
+        self.walker = Some(walker);
+    }
+
+    fn read_from_cached_doc(&self) -> Vec<UiElement> {
+        let (Some(ref doc), Some(ref walker)) = (&self.doc_root, &self.walker) else {
+            return Vec::new();
+        };
+        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+        queue.push_back((doc.clone(), 1));
+        let mut elements = Vec::new();
+        let mut visited = 0usize;
+        while let Some((node, depth)) = queue.pop_front() {
+            if elements.len() >= 160 || visited >= 420 {
+                break;
+            }
+            visited += 1;
+            let ct = unsafe { node.CurrentControlType().map(|c| c.0).unwrap_or(-1) };
+            if let Some(role) = uia_control_type_to_role(ct) {
+                let name = unsafe {
+                    node.CurrentName()
+                        .map(|b| clean_invisible_chars(&b.to_string()))
+                        .unwrap_or_default()
+                };
+                if !name.is_empty() {
+                    if let Ok(r) = unsafe { node.CurrentBoundingRectangle() } {
+                        let w = (r.right - r.left) as f64;
+                        let h = (r.bottom - r.top) as f64;
+                        if w >= 2.0 && h >= 2.0 {
+                            let bounds = Rect::new(r.left as f64, r.top as f64, w, h);
+                            if self.region.intersect(&bounds).is_some() {
+                                let ref_id = format!("@e{}", elements.len() + 1);
+                                elements.push(UiElement {
+                                    ref_id,
+                                    role: role.to_string(),
+                                    title: truncate_chars(&name, 120),
+                                    value: String::new(),
+                                    description: String::new(),
+                                    bounds,
+                                    norm_center: bounds.norm_center_in(&self.region),
+                                    norm_bounds: bounds.norm_bounds_in(&self.region),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if depth < 12 && ct != UIA_TextControlTypeId.0 {
+                unsafe {
+                    let mut child_opt = walker.GetFirstChildElement(&node).ok();
+                    while let Some(child) = child_opt {
+                        if visited + queue.len() >= 600 {
+                            break;
+                        }
+                        let next = walker.GetNextSiblingElement(&child).ok();
+                        queue.push_back((child, depth + 1));
+                        child_opt = next;
+                    }
+                }
+            }
+        }
+        elements
+    }
+
+    pub fn read_elements(&mut self) -> Vec<UiElement> {
+        let fast = self.read_from_cached_doc();
+        if !fast.is_empty() {
+            return fast;
+        }
+        self.refresh_handle();
+        let retry = self.read_from_cached_doc();
+        if !retry.is_empty() {
+            return retry;
+        }
+        extract_elements_for_window(self.win_id, &self.region, 10)
+    }
+}

@@ -722,8 +722,10 @@ impl InputController for MacOsInput {
             self.post_key(code, true, flags)?;
             thread::sleep(Duration::from_millis(if human_mode {
                 rng.gen_range(28..=70)
+            } else if flags == 0 {
+                3
             } else {
-                15
+                12
             }));
             self.post_key(code, false, flags)?;
             if idx + 1 < total {

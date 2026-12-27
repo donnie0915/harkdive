@@ -289,10 +289,18 @@ pub fn grid_to_bitboard(grid: &[u32; 16]) -> u64 {
     b
 }
 
-/// 对当前 4×4 棋盘使用带置换表的动态深度（3~5 层）Expectimax 返回按期望得分从高到低排序的所有合法移动方向。
+/// 对当前 4×4 棋盘使用带置换表的自适应深度（2~5 层）Expectimax 返回按期望得分从高到低排序的所有合法移动方向。
 pub fn ranked_2048_moves(grid: &[u32; 16]) -> Vec<GridDir> {
     let board = grid_to_bitboard(grid);
-    let depth = (count_distinct_tiles(board).saturating_sub(2)).clamp(3, 5);
+    let empty = count_empty(board);
+    let max_tile = grid.iter().copied().max().unwrap_or(0);
+    let depth = if max_tile < 256 && empty >= 6 {
+        2
+    } else if max_tile < 1024 && empty >= 5 {
+        3
+    } else {
+        (count_distinct_tiles(board).saturating_sub(2)).clamp(3, 5)
+    };
     let mut tt = HashMap::with_capacity(4096);
 
     let mut scored: Vec<(GridDir, f64)> = Vec::with_capacity(4);
@@ -423,6 +431,16 @@ impl Grid4x4Tracker {
         elems: &[UiElement],
         last_dir: Option<GridDir>,
     ) -> Option<([u32; 16], u32)> {
+        self.extract_with_motion(elems, last_dir)
+            .map(|(grid, max_tile, _)| (grid, max_tile))
+    }
+
+    /// 从当前帧 AX 元素提取 `(4x4 棋盘数组, 最大方块值, 是否仍处于滑动/合并动画过渡态)`。
+    pub fn extract_with_motion(
+        &mut self,
+        elems: &[UiElement],
+        last_dir: Option<GridDir>,
+    ) -> Option<([u32; 16], u32, bool)> {
         let mut raw_tiles: Vec<(u32, f64, f64, f64)> = Vec::new();
         for el in elems {
             if ax::is_top_browser_tab(el) || el.norm_bounds[3] <= 95.0 {
@@ -455,21 +473,30 @@ impl Grid4x4Tracker {
             return None;
         }
 
-        // 严控聚类容差上限 <= 38px，防止跨 3 格未校准间距放大容差误合并相邻列
         let tol = self
             .pitch
             .map(|p| (p * 0.30).clamp(18.0, 38.0))
             .unwrap_or(26.0);
+        let x_locked = self.seen_x.len() == 4;
+        let y_locked = self.seen_y.len() == 4;
         for &(_, cx, cy, _) in &raw_tiles {
-            Self::merge_cluster(&mut self.seen_x, cx, tol);
-            Self::merge_cluster(&mut self.seen_y, cy, tol);
+            if !x_locked {
+                Self::merge_cluster(&mut self.seen_x, cx, tol);
+            }
+            if !y_locked {
+                Self::merge_cluster(&mut self.seen_y, cy, tol);
+            }
         }
 
-        if self.seen_x.len() > 4 || self.seen_y.len() > 4 {
+        if self.seen_x.len() > 4 {
             self.seen_x.clear();
-            self.seen_y.clear();
-            for &(_, cx, cy, _) in &raw_tiles {
+            for &(_, cx, _, _) in &raw_tiles {
                 Self::merge_cluster(&mut self.seen_x, cx, 26.0);
+            }
+        }
+        if self.seen_y.len() > 4 {
+            self.seen_y.clear();
+            for &(_, _, cy, _) in &raw_tiles {
                 Self::merge_cluster(&mut self.seen_y, cy, 26.0);
             }
         }
@@ -508,9 +535,13 @@ impl Grid4x4Tracker {
         let align_bottom = !matches!(last_dir, Some(GridDir::Up));
         let cols = Self::infer_four_centers(&self.seen_x, pitch, align_right);
         let rows = Self::infer_four_centers(&self.seen_y, pitch, align_bottom);
+        let fully_calibrated = self.seen_x.len() == 4 && self.seen_y.len() == 4;
 
         let mut grid = [0u32; 16];
+        let mut cell_counts = [0u8; 16];
         let mut max_tile = 0u32;
+        let mut in_motion = raw_tiles.len() > 16;
+
         for (val, cx, cy, _) in raw_tiles {
             let (best_c, dist_x) = cols
                 .iter()
@@ -525,7 +556,16 @@ impl Grid4x4Tracker {
                 .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
                 .unwrap();
             if dist_x <= pitch * 0.72 && dist_y <= pitch * 0.72 {
-                let slot = &mut grid[best_r * 4 + best_c];
+                if fully_calibrated && (dist_x > pitch * 0.18 || dist_y > pitch * 0.18) {
+                    in_motion = true;
+                }
+                let cell_idx = best_r * 4 + best_c;
+                cell_counts[cell_idx] = cell_counts[cell_idx].saturating_add(1);
+                if cell_counts[cell_idx] > 1 {
+                    // 同一格存在新旧重叠块，说明 CSS 合并过渡动画尚未清理旧 DOM 节点
+                    in_motion = true;
+                }
+                let slot = &mut grid[cell_idx];
                 if val > *slot {
                     *slot = val;
                 }
@@ -536,9 +576,15 @@ impl Grid4x4Tracker {
         }
 
         if max_tile == 0 {
+            if x_locked || y_locked {
+                // 窗口可能被用户整体拖动到了新坐标，重置靶心校准缓存
+                self.seen_x.clear();
+                self.seen_y.clear();
+                self.pitch = None;
+            }
             None
         } else {
-            Some((grid, max_tile))
+            Some((grid, max_tile, in_motion))
         }
     }
 }
@@ -642,5 +688,46 @@ mod tests {
         }
 
         assert!(max_rank >= 11, "应稳稳合出 2048，实际 2^{max_rank}");
+    }
+
+    #[test]
+    fn test_extract_with_motion_detects_sliding_and_overlap() {
+        let mk = |val: &str, x: f64, y: f64| UiElement {
+            ref_id: "@e1".to_string(),
+            role: "AXStaticText".to_string(),
+            title: String::new(),
+            value: val.to_string(),
+            description: String::new(),
+            bounds: Rect::new(x, y, 20.0, 39.0),
+            norm_center: [500.0, 700.0],
+            norm_bounds: [350.0, 400.0, 650.0, 850.0],
+        };
+        let mut tracker = Grid4x4Tracker::default();
+        // 先喂齐 4x4 四角完成校准：x = 565, 687, 809, 931; y = 421, 543, 665, 787
+        let settled = vec![
+            mk("2", 565.0, 421.0),
+            mk("4", 687.0, 543.0),
+            mk("8", 809.0, 665.0),
+            mk("16", 931.0, 787.0),
+        ];
+        let (_, _, motion0) = tracker.extract_with_motion(&settled, Some(GridDir::Down)).unwrap();
+        assert!(!motion0, "精准落在靶心上的静止帧不应标记为 in_motion");
+
+        // 某方块正滑在半路（y = 482，偏离靶心 61px > pitch * 0.18）-> in_motion = true
+        let sliding = vec![
+            mk("2", 565.0, 482.0),
+            mk("16", 931.0, 787.0),
+        ];
+        let (_, _, motion1) = tracker.extract_with_motion(&sliding, Some(GridDir::Down)).unwrap();
+        assert!(motion1, "半路滑动中的帧应标记为 in_motion=true 防止抢跑");
+
+        // 同一格存在合并动画尚未移除的重叠块 -> in_motion = true
+        let overlap = vec![
+            mk("8", 931.0, 787.0),
+            mk("8", 932.0, 787.0),
+            mk("16", 931.0, 787.0),
+        ];
+        let (_, _, motion2) = tracker.extract_with_motion(&overlap, Some(GridDir::Down)).unwrap();
+        assert!(motion2, "同格重叠合并过渡帧应标记为 in_motion=true");
     }
 }
