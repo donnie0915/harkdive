@@ -639,10 +639,7 @@ pub fn filter_elements_for_task<'a>(
             }
             // 2. 标签标题核心词命中用户任务描述
             let core: String = title_low.chars().take(8).collect();
-            if core.chars().count() >= 2 && task_low.contains(&core) {
-                return true;
-            }
-            false
+            core.chars().count() >= 2 && task_low.contains(&core)
         })
         .collect()
 }
@@ -876,12 +873,153 @@ fn bfs_extract_lean_web(root: &CfRef, region: &Rect) -> Vec<UiElement> {
     out
 }
 
-/// 会话级高速窗口探针：在单轮高频循环（如 `repeat_keys` 连续走 800+ 步）内缓存目标窗口与 `AXWebArea` 句柄，
-/// 免去每一步重复枚举桌面窗口和重复唤醒 Chromium AX 树的数百毫秒开销。
+/// 纯函数：判断文本是否为 2048 棋盘有效 2 的幂方块数字（`2..=65536`）。
+pub fn is_power2_tile_label(raw: &str) -> bool {
+    let Ok(v) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    (2..=65536).contains(&v) && v.is_power_of_two()
+}
+
+/// 纯函数：统计 `UiElement` 列表中属于 2 的幂方块文本的元素个数。
+pub fn count_power2_tile_elements(elems: &[UiElement]) -> usize {
+    elems
+        .iter()
+        .filter(|el| {
+            let text = if !el.value.is_empty() {
+                el.value.as_str()
+            } else {
+                el.title.as_str()
+            };
+            is_power2_tile_label(text)
+        })
+        .count()
+}
+
+/// 纯函数：判断候选容器几何尺寸是否符合 4×4 正方形棋盘外框的物理不变量
+/// （排除单格 `< 180px` 与单行/单列细长条容器，宽高比锁定在 `[0.65, 1.55]`）。
+pub fn is_valid_board_container_rect(w: f64, h: f64) -> bool {
+    if !w.is_finite() || !h.is_finite() || w < 180.0 || h < 180.0 {
+        return false;
+    }
+    let ratio = w / h;
+    (0.65..=1.55).contains(&ratio)
+}
+
+#[cfg(target_os = "macos")]
+fn count_power2_tiles_under(root: AXUIElementRef, max_visit: usize) -> usize {
+    let Some(start) = CfRef::retain(root) else {
+        return 0;
+    };
+    let mut q: VecDeque<(CfRef, usize)> = VecDeque::with_capacity(32);
+    q.push_back((start, 0));
+    let mut visited = 0usize;
+    let mut count = 0usize;
+    while let Some((node, depth)) = q.pop_front() {
+        if visited >= max_visit {
+            break;
+        }
+        visited += 1;
+        let ptr = node.as_ptr();
+        let role = ax_attr_string(ptr, "AXRole");
+        if role == "AXStaticText" {
+            let v = ax_attr_string(ptr, "AXValue");
+            let text = if !v.is_empty() {
+                v
+            } else {
+                ax_attr_string(ptr, "AXTitle")
+            };
+            if is_power2_tile_label(&text) {
+                count += 1;
+            }
+            continue;
+        }
+        if depth >= 10 || matches!(role.as_str(), "AXTabGroup" | "AXToolbar" | "AXButton") {
+            continue;
+        }
+        if let Some(children) = ax_copy_attr(ptr, "AXChildren") {
+            if unsafe { CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() } {
+                let len = unsafe { CFArrayGetCount(children.as_ptr()) }.min(36);
+                for i in 0..len {
+                    let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) };
+                    if !child.is_null() {
+                        if let Some(retained) = CfRef::retain(child) {
+                            q.push_back((retained, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// 自顶向下在 `AXWebArea` 内锁定包含全部当前 2 的幂方块的最深正方形棋盘父容器（`AXGroup`），
+/// 使后续 900+ 步读盘仅需扫描棋盘内 ~20 个子节点而非整页数百个 DOM 节点。
+#[cfg(target_os = "macos")]
+fn find_square_board_subroot(web_root: &CfRef, expected_tiles: usize) -> Option<CfRef> {
+    if expected_tiles < 2 {
+        return None;
+    }
+    let mut curr = CfRef::retain(web_root.as_ptr())?;
+    let mut best: Option<CfRef> = None;
+
+    for _ in 0..8 {
+        let Some(children) = ax_copy_attr(curr.as_ptr(), "AXChildren") else {
+            break;
+        };
+        if unsafe { CFGetTypeID(children.as_ptr()) != CFArrayGetTypeID() } {
+            break;
+        }
+        let len = unsafe { CFArrayGetCount(children.as_ptr()) }.min(32);
+        let mut next_match: Option<CfRef> = None;
+
+        for i in 0..len {
+            let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) };
+            if child.is_null() {
+                continue;
+            }
+            let role = ax_attr_string(child, "AXRole");
+            if matches!(
+                role.as_str(),
+                "AXStaticText" | "AXButton" | "AXHeading" | "AXLink" | "AXTabGroup" | "AXToolbar"
+            ) {
+                continue;
+            }
+            let Some((w, h)) = ax_attr_size(child, "AXSize") else {
+                continue;
+            };
+            if !is_valid_board_container_rect(w, h) {
+                continue;
+            }
+            if count_power2_tiles_under(child, 180) >= expected_tiles {
+                if let Some(retained) = CfRef::retain(child) {
+                    next_match = Some(retained);
+                    break;
+                }
+            }
+        }
+
+        if let Some(matched) = next_match {
+            best = CfRef::retain(matched.as_ptr());
+            curr = matched;
+        } else {
+            break;
+        }
+    }
+
+    best
+}
+
+/// 会话级高速窗口探针：在单轮高频循环（如 `repeat_keys` 连续走 800+ 步）内缓存目标窗口、`AXWebArea`
+/// 及可选的 4×4 棋盘正方形局部 `AXGroup` 子容器句柄，免去每一步重复枚举桌面窗口和全页 DOM 扫描开销。
 #[cfg(target_os = "macos")]
 pub struct FastWindowProbe {
     app_filter: Option<String>,
     web_root: Option<CfRef>,
+    board_subroot: Option<CfRef>,
+    want_board_lock: bool,
+    board_lock_attempted: bool,
     pid: i32,
     region: Rect,
     allowed: Vec<Rect>,
@@ -890,9 +1028,16 @@ pub struct FastWindowProbe {
 #[cfg(target_os = "macos")]
 impl FastWindowProbe {
     pub fn new(app_filter: Option<&str>) -> Self {
+        Self::with_board_focus(app_filter, false)
+    }
+
+    pub fn with_board_focus(app_filter: Option<&str>, want_board_lock: bool) -> Self {
         let mut probe = Self {
             app_filter: app_filter.map(String::from),
             web_root: None,
+            board_subroot: None,
+            want_board_lock,
+            board_lock_attempted: false,
             pid: 0,
             region: Rect::new(0.0, 0.0, 1440.0, 900.0),
             allowed: Vec::new(),
@@ -903,6 +1048,8 @@ impl FastWindowProbe {
 
     fn refresh_handle(&mut self) {
         self.web_root = None;
+        self.board_subroot = None;
+        self.board_lock_attempted = false;
         if !state::check_accessibility() {
             return;
         }
@@ -944,9 +1091,25 @@ impl FastWindowProbe {
     }
 
     pub fn read_elements(&mut self) -> Vec<UiElement> {
+        if let Some(ref sub) = self.board_subroot {
+            let sub_elems = bfs_extract_lean_web(sub, &self.region);
+            if count_power2_tile_elements(&sub_elems) >= 2 {
+                return sub_elems;
+            }
+            // 子容器失效或方块被遮罩替换，立即清除子容器回退读取完整 web_root
+            self.board_subroot = None;
+        }
+
         if let Some(ref root) = self.web_root {
             let elems = bfs_extract_lean_web(root, &self.region);
             if !elems.is_empty() {
+                if self.want_board_lock && !self.board_lock_attempted {
+                    self.board_lock_attempted = true;
+                    let tile_cnt = count_power2_tile_elements(&elems);
+                    if tile_cnt >= 2 {
+                        self.board_subroot = find_square_board_subroot(root, tile_cnt);
+                    }
+                }
                 return elems;
             }
         }
@@ -954,6 +1117,13 @@ impl FastWindowProbe {
         if let Some(ref root) = self.web_root {
             let elems = bfs_extract_lean_web(root, &self.region);
             if !elems.is_empty() {
+                if self.want_board_lock && !self.board_lock_attempted {
+                    self.board_lock_attempted = true;
+                    let tile_cnt = count_power2_tile_elements(&elems);
+                    if tile_cnt >= 2 {
+                        self.board_subroot = find_square_board_subroot(root, tile_cnt);
+                    }
+                }
                 return elems;
             }
         }
@@ -1708,5 +1878,23 @@ mod tests {
 
         let kept3 = filter_elements_for_task(&elems, Some("2048 Game"), "关掉最后一个标签页");
         assert_eq!(kept3.len(), 11);
+    }
+
+    #[test]
+    fn test_is_valid_board_container_rect_excludes_single_cell_and_row() {
+        // 标准 4x4 棋盘容器（正方形或轻微含边距矩形）
+        assert!(is_valid_board_container_rect(500.0, 500.0));
+        assert!(is_valid_board_container_rect(460.0, 520.0));
+        // 单格（< 180px）必须排除
+        assert!(!is_valid_board_container_rect(106.0, 106.0));
+        // 单行（480x110，宽高比 ~4.36）与单列（110x480，宽高比 ~0.23）必须排除
+        assert!(!is_valid_board_container_rect(480.0, 110.0));
+        assert!(!is_valid_board_container_rect(110.0, 480.0));
+
+        assert!(is_power2_tile_label("2"));
+        assert!(is_power2_tile_label("2048"));
+        assert!(!is_power2_tile_label("1"));
+        assert!(!is_power2_tile_label("3"));
+        assert!(!is_power2_tile_label("Score: 16"));
     }
 }

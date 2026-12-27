@@ -445,6 +445,20 @@ pub fn locate_harkdive_bin() -> PathBuf {
     }
 }
 
+/// `harkdive run` CLI 参数构造规格。
+#[derive(Debug, Clone, Copy)]
+pub struct RunArgsSpec<'a> {
+    pub task: &'a str,
+    pub app: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub dual_agent: Option<bool>,
+    pub human: bool,
+    pub dry_run: bool,
+    pub trace_dir: Option<&'a Path>,
+}
+
 /// 纯函数：构建 `harkdive run` CLI 参数数组。
 #[allow(clippy::too_many_arguments)]
 pub fn build_run_args(
@@ -457,62 +471,52 @@ pub fn build_run_args(
     dry_run: bool,
     trace_dir: Option<&Path>,
 ) -> Vec<String> {
-    build_run_args_with_dual(
+    build_run_args_from_spec(&RunArgsSpec {
         task,
         app,
         provider,
         model,
         effort,
-        None,
+        dual_agent: None,
         human,
         dry_run,
         trace_dir,
-    )
+    })
 }
 
-pub fn build_run_args_with_dual(
-    task: &str,
-    app: Option<&str>,
-    provider: Option<&str>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    dual_agent: Option<bool>,
-    human: bool,
-    dry_run: bool,
-    trace_dir: Option<&Path>,
-) -> Vec<String> {
+pub fn build_run_args_from_spec(spec: &RunArgsSpec<'_>) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--json".to_string(),
         "--task".to_string(),
-        task.trim().to_string(),
+        spec.task.trim().to_string(),
     ];
-    if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(a) = spec.app.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--app".to_string());
         args.push(a.to_string());
     }
-    if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = spec.provider.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--provider".to_string());
         args.push(p.to_string());
     }
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(m) = spec.model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--model".to_string());
         args.push(m.to_string());
     }
-    if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(e) = spec.effort.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--effort".to_string());
         args.push(e.to_string());
     }
-    match dual_agent {
+    match spec.dual_agent {
         Some(true) => args.push("--dual-agent".to_string()),
         Some(false) => args.push("--no-fast".to_string()),
         None => {}
     }
-    args.push(if human { "--human" } else { "--instant" }.to_string());
-    if dry_run {
+    args.push(if spec.human { "--human" } else { "--instant" }.to_string());
+    if spec.dry_run {
         args.push("--dry-run".to_string());
     }
-    if let Some(dir) = trace_dir {
+    if let Some(dir) = spec.trace_dir {
         args.push("--save-trace".to_string());
         args.push(dir.to_string_lossy().into_owned());
     }
@@ -660,6 +664,7 @@ async fn get_models() -> Value {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn run_task(
     task: String,
     app: Option<String>,
@@ -678,17 +683,17 @@ async fn run_task(
     } else {
         prepare_run_trace_dir(&resolve_traces_root(), KEEP_LAST_TRACES)
     };
-    let args = build_run_args_with_dual(
-        &task,
-        app.as_deref(),
-        provider.as_deref(),
-        model.as_deref(),
-        effort.as_deref(),
+    let args = build_run_args_from_spec(&RunArgsSpec {
+        task: &task,
+        app: app.as_deref(),
+        provider: provider.as_deref(),
+        model: model.as_deref(),
+        effort: effort.as_deref(),
         dual_agent,
         human,
         dry_run,
-        trace_dir.as_deref(),
-    );
+        trace_dir: trace_dir.as_deref(),
+    });
     let (code, stdout, stderr) = exec_harkdive_raw(&args).await?;
     if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
         if let (Some(ref dir), Value::Object(ref mut map)) = (&trace_dir, &mut parsed) {

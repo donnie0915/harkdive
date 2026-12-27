@@ -11,7 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 
-use crate::agent::executor::{execute_batch_with_memory, BatchOutcome, ExecOptions, SessionMemory};
+use crate::agent::executor::{
+    execute_batch_with_progress, BatchExecState, BatchOutcome, ExecOptions, SessionMemory,
+};
 use crate::config::{redact_secrets, write_private_file};
 use crate::platform::ax;
 use crate::platform::input::InputController;
@@ -19,7 +21,7 @@ use crate::platform::screen::{self, FrameStability};
 use crate::platform::state;
 use crate::provider::{
     build_system_prompt, build_user_prompt_with_context, parse_action_batch, ModelRequest,
-    ProviderRouter,
+    ProviderRouter, StepRouteContext,
 };
 use crate::types::{
     Action, ActionLog, ExitCode, HarkError, Observation, Rect, RunResult, RunStatus, StepRecord,
@@ -253,7 +255,7 @@ pub fn infer_preactivate_url_from_task(task: &str) -> Option<(String, Option<&'s
         })
         .collect();
     let clean_url = raw_token
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
         .to_string();
     if clean_url.len() <= "https://a.b".len() || clean_url.chars().any(|c| c.is_control()) {
         return None;
@@ -922,12 +924,26 @@ impl fmt::Debug for LoopConfig {
     }
 }
 
+/// 单步内部长耗时动作（如 2048 高频连招）实时进度回调 `(step, status_summary)`。
+pub type ProgressCallback = Arc<dyn Fn(usize, &str) + Send + Sync>;
+
 /// 执行完整闭环。
 pub async fn run_loop(
     cfg: &LoopConfig,
     router: &ProviderRouter,
     observer: &dyn Observer,
     input: &dyn InputController,
+) -> RunResult {
+    run_loop_with_progress(cfg, router, observer, input, None).await
+}
+
+/// 执行完整闭环并支持单步内高频子动作实时状态刷新。
+pub async fn run_loop_with_progress(
+    cfg: &LoopConfig,
+    router: &ProviderRouter,
+    observer: &dyn Observer,
+    input: &dyn InputController,
+    on_progress: Option<&ProgressCallback>,
 ) -> RunResult {
     let run_start = Instant::now();
     let mut steps = Vec::new();
@@ -1112,17 +1128,16 @@ pub async fn run_loop(
             step,
         };
 
-        let (provider_name, model_name, route_reason, model_res) = router
-            .complete_step_dual(
-                &cfg.task,
-                cfg.app_filter.as_deref(),
-                step,
-                last_parse_failed,
-                consecutive_stagnant_steps,
-                needs_planner_rescue,
-                &req,
-            )
-            .await;
+        let route_ctx = StepRouteContext {
+            task: &cfg.task,
+            app_filter: cfg.app_filter.as_deref(),
+            step,
+            last_parse_failed,
+            consecutive_stagnant_steps,
+            needs_planner_rescue,
+        };
+        let (provider_name, model_name, route_reason, model_res) =
+            router.complete_step_dual(&route_ctx, &req).await;
 
         let (raw_output, step_usage) = match model_res {
             Ok(resp) => {
@@ -1255,14 +1270,25 @@ pub async fn run_loop(
                 );
             }
         }
-        let outcome = execute_batch_with_memory(
+        let step_progress_fn = on_progress.map(|cb| {
+            let cb = Arc::clone(cb);
+            move |msg: &str| {
+                cb(step, msg);
+            }
+        });
+        let outcome = execute_batch_with_progress(
             &batch.actions,
             &obs,
             input,
             &exec_opts,
             |af, sub| observer.assert_window(af, sub),
-            &mut memory,
-            &mut logs,
+            BatchExecState {
+                memory: &mut memory,
+                logs: &mut logs,
+                on_progress: step_progress_fn
+                    .as_ref()
+                    .map(|f| f as &(dyn Fn(&str) + Send + Sync)),
+            },
         );
 
         match outcome {

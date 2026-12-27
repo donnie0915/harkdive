@@ -445,10 +445,42 @@ pub fn quick_window_elements(app_filter: Option<&str>) -> Vec<UiElement> {
     extract_elements_for_window(Some(win.id), &win.bounds, 10)
 }
 
-/// 会话级高速窗口探针（Windows UIA）：缓存目标窗口 `HWND` 与网页 `Document` 节点，减少循环内重复查找开销。
+fn is_power2_tile_label(raw: &str) -> bool {
+    let Ok(v) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    (2..=65536).contains(&v) && v.is_power_of_two()
+}
+
+fn count_power2_tile_elements(elems: &[UiElement]) -> usize {
+    elems
+        .iter()
+        .filter(|el| {
+            let text = if !el.value.is_empty() {
+                el.value.as_str()
+            } else {
+                el.title.as_str()
+            };
+            is_power2_tile_label(text)
+        })
+        .count()
+}
+
+fn is_valid_board_container_rect(w: f64, h: f64) -> bool {
+    if !w.is_finite() || !h.is_finite() || w < 180.0 || h < 180.0 {
+        return false;
+    }
+    let ratio = w / h;
+    (0.65..=1.55).contains(&ratio)
+}
+
+/// 会话级高速窗口探针（Windows UIA）：缓存目标窗口 `HWND`、网页 `Document` 节点及可选的 4×4 棋盘正方形子容器，减少循环内重复查找开销。
 pub struct FastWindowProbe {
     app_filter: Option<String>,
     doc_root: Option<IUIAutomationElement>,
+    board_subroot: Option<IUIAutomationElement>,
+    want_board_lock: bool,
+    board_lock_attempted: bool,
     walker: Option<windows::Win32::UI::Accessibility::IUIAutomationTreeWalker>,
     win_id: Option<u32>,
     region: Rect,
@@ -456,9 +488,16 @@ pub struct FastWindowProbe {
 
 impl FastWindowProbe {
     pub fn new(app_filter: Option<&str>) -> Self {
+        Self::with_board_focus(app_filter, false)
+    }
+
+    pub fn with_board_focus(app_filter: Option<&str>, want_board_lock: bool) -> Self {
         let mut p = Self {
             app_filter: app_filter.map(String::from),
             doc_root: None,
+            board_subroot: None,
+            want_board_lock,
+            board_lock_attempted: false,
             walker: None,
             win_id: None,
             region: Rect::new(0.0, 0.0, 1920.0, 1080.0),
@@ -469,6 +508,8 @@ impl FastWindowProbe {
 
     fn refresh_handle(&mut self) {
         self.doc_root = None;
+        self.board_subroot = None;
+        self.board_lock_attempted = false;
         self.walker = None;
         let Some(win) = state::find_target_window(self.app_filter.as_deref()) else {
             return;
@@ -524,12 +565,12 @@ impl FastWindowProbe {
         self.walker = Some(walker);
     }
 
-    fn read_from_cached_doc(&self) -> Vec<UiElement> {
-        let (Some(ref doc), Some(ref walker)) = (&self.doc_root, &self.walker) else {
+    fn read_from_element(&self, root: &IUIAutomationElement) -> Vec<UiElement> {
+        let Some(ref walker) = self.walker else {
             return Vec::new();
         };
         let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
-        queue.push_back((doc.clone(), 1));
+        queue.push_back((root.clone(), 1));
         let mut elements = Vec::new();
         let mut visited = 0usize;
         while let Some((node, depth)) = queue.pop_front() {
@@ -582,6 +623,79 @@ impl FastWindowProbe {
             }
         }
         elements
+    }
+
+    fn try_find_square_board_subroot(&self, expected_tiles: usize) -> Option<IUIAutomationElement> {
+        if expected_tiles < 2 {
+            return None;
+        }
+        let (Some(ref doc), Some(ref walker)) = (&self.doc_root, &self.walker) else {
+            return None;
+        };
+        let mut curr = doc.clone();
+        let mut best: Option<IUIAutomationElement> = None;
+
+        for _ in 0..8 {
+            let mut next_match: Option<IUIAutomationElement> = None;
+            unsafe {
+                let mut child_opt = walker.GetFirstChildElement(&curr).ok();
+                let mut count = 0usize;
+                while let Some(child) = child_opt {
+                    if count >= 32 {
+                        break;
+                    }
+                    count += 1;
+                    let next = walker.GetNextSiblingElement(&child).ok();
+                    let ct = child.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+                    if ct != UIA_TextControlTypeId.0
+                        && ct != UIA_TabControlTypeId.0
+                        && ct != UIA_ToolBarControlTypeId.0
+                    {
+                        if let Ok(r) = child.CurrentBoundingRectangle() {
+                            let w = (r.right - r.left) as f64;
+                            let h = (r.bottom - r.top) as f64;
+                            if is_valid_board_container_rect(w, h) {
+                                let sub_elems = self.read_from_element(&child);
+                                if count_power2_tile_elements(&sub_elems) >= expected_tiles {
+                                    next_match = Some(child);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    child_opt = next;
+                }
+            }
+            if let Some(matched) = next_match {
+                best = Some(matched.clone());
+                curr = matched;
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    fn read_from_cached_doc(&mut self) -> Vec<UiElement> {
+        if let Some(ref sub) = self.board_subroot {
+            let sub_elems = self.read_from_element(sub);
+            if count_power2_tile_elements(&sub_elems) >= 2 {
+                return sub_elems;
+            }
+            self.board_subroot = None;
+        }
+        let Some(ref doc) = self.doc_root else {
+            return Vec::new();
+        };
+        let elems = self.read_from_element(doc);
+        if !elems.is_empty() && self.want_board_lock && !self.board_lock_attempted {
+            self.board_lock_attempted = true;
+            let tile_cnt = count_power2_tile_elements(&elems);
+            if tile_cnt >= 2 {
+                self.board_subroot = self.try_find_square_board_subroot(tile_cnt);
+            }
+        }
+        elems
     }
 
     pub fn read_elements(&mut self) -> Vec<UiElement> {

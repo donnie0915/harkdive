@@ -244,6 +244,27 @@ pub fn effective_wait_ms(raw_ms: u64, idx: usize, actions: &[Action], human_mode
     }
 }
 
+/// 单步长耗时动作（如 `repeat_keys` 连续合成 2048）的实时进度回调签名。
+pub type ActionProgressFn<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// 批量动作执行可变状态容器（记忆、日志与可选实时进度回调）。
+pub struct BatchExecState<'a, 'p> {
+    pub memory: &'a mut SessionMemory,
+    pub logs: &'a mut Vec<ActionLog>,
+    pub on_progress: Option<ActionProgressFn<'p>>,
+}
+
+/// `repeat_keys` 高频循环执行参数。
+#[derive(Debug, Clone)]
+pub struct RepeatKeysParams<'a> {
+    pub keys: &'a [String],
+    pub fallback_keys: &'a [String],
+    pub max_rounds: u32,
+    pub gap_ms: u64,
+    pub stop_texts: &'a [String],
+    pub human_mode: bool,
+}
+
 /// 执行动作批并维护跨步工作台记忆 `SessionMemory`。
 pub fn execute_batch_with_memory<F>(
     actions: &[Action],
@@ -257,6 +278,37 @@ pub fn execute_batch_with_memory<F>(
 where
     F: Fn(Option<&str>, &str) -> Result<(), HarkError>,
 {
+    execute_batch_with_progress(
+        actions,
+        obs,
+        input,
+        opts,
+        window_checker,
+        BatchExecState {
+            memory,
+            logs,
+            on_progress: None,
+        },
+    )
+}
+
+/// 执行动作批并支持实时子步骤进度汇报（供悬浮胶囊刷新步数与最大方块状态）。
+pub fn execute_batch_with_progress<F>(
+    actions: &[Action],
+    obs: &Observation,
+    input: &dyn InputController,
+    opts: &ExecOptions<'_>,
+    window_checker: F,
+    state: BatchExecState<'_, '_>,
+) -> Result<BatchOutcome, HarkError>
+where
+    F: Fn(Option<&str>, &str) -> Result<(), HarkError>,
+{
+    let BatchExecState {
+        memory,
+        logs,
+        on_progress,
+    } = state;
     // 防止连续多图贴入或紧跟 type_text 覆写剪贴板导致终端尚未异步读完上一张图片
     const IMAGE_PASTE_SETTLE: Duration = Duration::from_millis(650);
     let mut clipboard_has_pending_image = false;
@@ -645,16 +697,20 @@ where
                     if let Some(sub) = opts.assert_window {
                         window_checker(opts.app_filter, sub)?;
                     }
-                    let mut fast_probe = ax::FastWindowProbe::new(opts.app_filter);
-                    run_repeat_keys_with_probe(
-                        input,
+                    let mut fast_probe = ax::FastWindowProbe::with_board_focus(opts.app_filter, true);
+                    let rk_params = RepeatKeysParams {
                         keys,
                         fallback_keys,
-                        rounds,
+                        max_rounds: rounds,
                         gap_ms,
                         stop_texts,
-                        opts.human_mode,
+                        human_mode: opts.human_mode,
+                    };
+                    run_repeat_keys_with_probe_and_progress(
+                        input,
+                        &rk_params,
                         || fast_probe.read_elements(),
+                        on_progress,
                     )?
                 };
                 logs.push(ActionLog {
@@ -838,17 +894,31 @@ pub fn has_withheld_arrow_direction(keys: &[String], fallback_keys: &[String]) -
 /// 并在安全方向全部锁死时自动中断交回思考 Agent 救场（`stall_yield_for_planner`），或命中新增 `stop_texts` 立停。
 pub fn run_repeat_keys_with_probe<F>(
     input: &dyn InputController,
-    keys: &[String],
-    fallback_keys: &[String],
-    max_rounds: u32,
-    gap_ms: u64,
-    stop_texts: &[String],
-    human_mode: bool,
-    mut probe_elements: F,
+    params: &RepeatKeysParams<'_>,
+    probe_elements: F,
 ) -> Result<String, HarkError>
 where
     F: FnMut() -> Vec<UiElement>,
 {
+    run_repeat_keys_with_probe_and_progress(input, params, probe_elements, None)
+}
+
+pub fn run_repeat_keys_with_probe_and_progress<F>(
+    input: &dyn InputController,
+    params: &RepeatKeysParams<'_>,
+    mut probe_elements: F,
+    on_progress: Option<ActionProgressFn<'_>>,
+) -> Result<String, HarkError>
+where
+    F: FnMut() -> Vec<UiElement>,
+{
+    let keys = params.keys;
+    let fallback_keys = params.fallback_keys;
+    let max_rounds = params.max_rounds;
+    let gap_ms = params.gap_ms;
+    let stop_texts = params.stop_texts;
+    let human_mode = params.human_mode;
+
     let stop_lows: Vec<String> = stop_texts
         .iter()
         .map(|s| s.trim().to_lowercase())
@@ -860,12 +930,11 @@ where
     if crate::agent::grid_2048::should_use_2048_grid_solver(keys, stop_texts, &init_elems) {
         return run_smart_2048_grid_loop(
             input,
-            max_rounds,
-            gap_ms,
+            params,
             &stop_lows,
-            human_mode,
             init_elems,
             probe_elements,
+            on_progress,
         );
     }
 
@@ -894,7 +963,11 @@ where
             continue;
         }
         let is_last_round = round_idx + 1 == max_rounds;
-        if sample_stride > 1 && stalled_rounds == 0 && !is_last_round && (executed_rounds % sample_stride != 0) {
+        if sample_stride > 1
+            && stalled_rounds == 0
+            && !is_last_round
+            && !executed_rounds.is_multiple_of(sample_stride)
+        {
             continue;
         }
 
@@ -973,28 +1046,38 @@ where
 
 fn run_smart_2048_grid_loop<F>(
     input: &dyn InputController,
-    max_rounds: u32,
-    gap_ms: u64,
+    params: &RepeatKeysParams<'_>,
     stop_lows: &[String],
-    human_mode: bool,
     init_elems: Vec<UiElement>,
     mut probe_elements: F,
+    on_progress: Option<ActionProgressFn<'_>>,
 ) -> Result<String, HarkError>
 where
     F: FnMut() -> Vec<UiElement>,
 {
     use crate::agent::grid_2048::{ranked_2048_moves, Grid4x4Tracker, GridDir};
 
+    let max_rounds = params.max_rounds;
+    let gap_ms = params.gap_ms;
+    let human_mode = params.human_mode;
+
     let step_budget = ((max_rounds as usize) * 35).clamp(800, 2600);
+    // 网页 2048 CSS 滑动过渡约需 ~38-50ms 落入靶心圈；将极速首拍设为 38ms + 8ms 细粒度早醒，彻底省去前 35ms 的半路空轮询
     let first_poll_ms = if gap_ms == 0 {
         0
     } else if human_mode {
         95
     } else {
-        12
+        38
     };
-    let poll_interval_ms = 11u64;
-    let max_polls = if first_poll_ms == 0 { 1usize } else if human_mode { 3 } else { 8 };
+    let poll_interval_ms = 8u64;
+    let max_polls = if first_poll_ms == 0 {
+        1usize
+    } else if human_mode {
+        3
+    } else {
+        8
+    };
     let target_tile: Option<u32> = if stop_lows.iter().any(|s| s == "4096") {
         Some(4096)
     } else if stop_lows.iter().any(|s| s == "2048") {
@@ -1012,6 +1095,7 @@ where
     let mut last_dir: Option<GridDir> = None;
     let mut total_keys = 0u32;
     let mut best_tile = 0u32;
+    let mut last_reported_tile = 0u32;
     let mut stop_reason = "max_rounds_reached".to_string();
     let mut blind_retries = 0u32;
 
@@ -1019,6 +1103,9 @@ where
         let (curr_labels, _) = extract_content_labels_and_fingerprint(&curr_elems);
         if step_idx > 0 {
             if let Some(hit) = check_new_stop_text_hit(&curr_labels, &initial_labels, stop_lows) {
+                if let Ok(v) = hit.parse::<u32>() {
+                    best_tile = best_tile.max(v);
+                }
                 stop_reason = format!("stop_text:{hit}");
                 break;
             }
@@ -1049,6 +1136,16 @@ where
             }
         }
 
+        if let Some(cb) = on_progress {
+            let milestone = best_tile >= 128 && best_tile > last_reported_tile;
+            if milestone || (total_keys > 0 && total_keys.is_multiple_of(20)) {
+                last_reported_tile = best_tile;
+                cb(&format!(
+                    "2048 连招中 · {total_keys} 步 · 最大块 {best_tile}"
+                ));
+            }
+        }
+
         let ranked = ranked_2048_moves(&grid);
         if ranked.is_empty() {
             stop_reason = "game_over".to_string();
@@ -1074,6 +1171,9 @@ where
                 let (next_labels, _) = extract_content_labels_and_fingerprint(&next_elems);
                 if let Some(hit) = check_new_stop_text_hit(&next_labels, &initial_labels, stop_lows)
                 {
+                    if let Ok(v) = hit.parse::<u32>() {
+                        best_tile = best_tile.max(v);
+                    }
                     stop_reason = format!("stop_text:{hit}");
                     return Ok(format!(
                         "repeat_keys(smart_grid) moves={total_keys} max_tile={best_tile} reason={stop_reason}"
@@ -1563,7 +1663,7 @@ mod tests {
             norm_bounds: [x - 20.0, 380.0, x + 20.0, 420.0],
         };
 
-        let frames = vec![
+        let frames = [
             vec![mk_el("List Header", 500.0), mk_el("Item 3", 370.0)],
             vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 5", 450.0)],
             vec![mk_el("List Header", 500.0), mk_el("Total: 999", 500.0), mk_el("Item 5", 450.0)],
@@ -1573,14 +1673,19 @@ mod tests {
         ];
         let mut cursor = 0usize;
         let rec = RecordKeys(Mutex::new(Vec::new()));
+        let primary_keys = ["ArrowDown".to_string(), "ArrowRight".to_string()];
+        let fb_keys = ["ArrowLeft".to_string(), "ArrowUp".to_string()];
+        let stops = ["999".to_string(), "End of list".to_string()];
         let summary = run_repeat_keys_with_probe(
             &rec,
-            &["ArrowDown".to_string(), "ArrowRight".to_string()],
-            &["ArrowLeft".to_string(), "ArrowUp".to_string()],
-            20,
-            0,
-            &["999".to_string(), "End of list".to_string()],
-            false,
+            &RepeatKeysParams {
+                keys: &primary_keys,
+                fallback_keys: &fb_keys,
+                max_rounds: 20,
+                gap_ms: 0,
+                stop_texts: &stops,
+                human_mode: false,
+            },
             || {
                 let idx = cursor.min(frames.len() - 1);
                 cursor += 1;
@@ -1603,17 +1708,104 @@ mod tests {
 
         let rec_stall = RecordKeys(Mutex::new(Vec::new()));
         let frozen_board = vec![mk_el("2048 Game", 500.0), mk_el("256", 610.0)];
+        let stall_keys = ["ArrowDown".to_string(), "ArrowRight".to_string()];
+        let stall_fb = ["ArrowLeft".to_string()];
+        let stall_stops = ["Game Over".to_string()];
         let yield_summary = run_repeat_keys_with_probe(
             &rec_stall,
-            &["ArrowDown".to_string(), "ArrowRight".to_string()],
-            &["ArrowLeft".to_string()],
-            30,
-            0,
-            &["Game Over".to_string()],
-            false,
+            &RepeatKeysParams {
+                keys: &stall_keys,
+                fallback_keys: &stall_fb,
+                max_rounds: 30,
+                gap_ms: 0,
+                stop_texts: &stall_stops,
+                human_mode: false,
+            },
             || frozen_board.clone(),
         )
         .unwrap();
         assert!(yield_summary.contains("reason=stall_yield_for_planner"));
+    }
+
+    #[test]
+    fn test_smart_2048_progress_callback_and_max_tile_log() {
+        use crate::types::Rect;
+        use std::sync::Mutex;
+
+        struct NoopInput;
+        impl InputController for NoopInput {
+            fn open_app(&self, _: &str) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn move_mouse(&self, _: (f64, f64), _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn click(&self, _: (f64, f64), _: crate::types::MouseButton, _: u32, _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn drag(&self, _: (f64, f64), _: (f64, f64), _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn type_text(&self, _: &str, _: bool, _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn press_key(&self, _: &[String], _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn scroll(&self, _: (f64, f64), _: i32, _: i32, _: bool) -> Result<(), HarkError> {
+                Ok(())
+            }
+        }
+
+        let mk_tile = |val: &str, x: f64, y: f64| UiElement {
+            ref_id: "@e1".to_string(),
+            role: "AXStaticText".to_string(),
+            title: String::new(),
+            value: val.to_string(),
+            description: String::new(),
+            bounds: Rect::new(x, y, 28.0, 39.0),
+            norm_center: [x, y],
+            norm_bounds: [x - 14.0, y - 19.0, x + 14.0, y + 19.0],
+        };
+
+        let frames = [
+            vec![mk_tile("1024", 807.0, 787.0), mk_tile("1024", 929.0, 787.0)],
+            vec![mk_tile("2", 565.0, 543.0), mk_tile("2048", 929.0, 787.0)],
+        ];
+        let mut idx = 0usize;
+        let progress_msgs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let keys = ["ArrowRight".to_string()];
+        let stops = ["2048".to_string(), "Game Over".to_string()];
+
+        let summary = run_repeat_keys_with_probe_and_progress(
+            &NoopInput,
+            &RepeatKeysParams {
+                keys: &keys,
+                fallback_keys: &[],
+                max_rounds: 20,
+                gap_ms: 0,
+                stop_texts: &stops,
+                human_mode: false,
+            },
+            || {
+                let cur = idx.min(frames.len() - 1);
+                idx += 1;
+                frames[cur].clone()
+            },
+            Some(&|msg: &str| {
+                progress_msgs.lock().unwrap().push(msg.to_string());
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            summary.contains("max_tile=2048") && summary.contains("reason=stop_text:2048"),
+            "提前命中 stop_text:2048 时应同步修正 max_tile=2048: {summary}"
+        );
+        let msgs = progress_msgs.lock().unwrap().clone();
+        assert!(
+            msgs.iter().any(|m| m.contains("最大块 1024")),
+            "应触发实时里程碑进度回调: {msgs:?}"
+        );
     }
 }

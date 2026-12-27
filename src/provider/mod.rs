@@ -390,6 +390,17 @@ pub struct ProviderRouter {
     pub fast: Option<Arc<dyn ModelProvider>>,
 }
 
+/// 单轮推理路由决策上下文。
+#[derive(Debug, Clone, Copy)]
+pub struct StepRouteContext<'a> {
+    pub task: &'a str,
+    pub app_filter: Option<&'a str>,
+    pub step: usize,
+    pub last_parse_failed: bool,
+    pub consecutive_stagnant_steps: usize,
+    pub needs_planner_rescue: bool,
+}
+
 impl ProviderRouter {
     pub fn new(primary: Arc<dyn ModelProvider>, fast: Option<Arc<dyn ModelProvider>>) -> Self {
         Self { primary, fast }
@@ -469,35 +480,29 @@ impl ProviderRouter {
         consecutive_stagnant_steps: usize,
         req: &ModelRequest,
     ) -> (String, String, &'static str, Result<ModelResponse, HarkError>) {
-        self.complete_step_dual(
+        let ctx = StepRouteContext {
             task,
             app_filter,
             step,
             last_parse_failed,
             consecutive_stagnant_steps,
-            false,
-            req,
-        )
-        .await
+            needs_planner_rescue: false,
+        };
+        self.complete_step_dual(&ctx, req).await
     }
 
     pub async fn complete_step_dual(
         &self,
-        task: &str,
-        app_filter: Option<&str>,
-        step: usize,
-        last_parse_failed: bool,
-        consecutive_stagnant_steps: usize,
-        needs_planner_rescue: bool,
+        ctx: &StepRouteContext<'_>,
         req: &ModelRequest,
     ) -> (String, String, &'static str, Result<ModelResponse, HarkError>) {
         let (provider, route_reason) = self.select_dual_agent(
-            task,
-            app_filter,
-            step,
-            last_parse_failed,
-            consecutive_stagnant_steps,
-            needs_planner_rescue,
+            ctx.task,
+            ctx.app_filter,
+            ctx.step,
+            ctx.last_parse_failed,
+            ctx.consecutive_stagnant_steps,
+            ctx.needs_planner_rescue,
         );
         let provider_name = provider.name().to_string();
         let model_name = provider.model().to_string();

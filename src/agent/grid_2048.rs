@@ -611,7 +611,7 @@ mod tests {
         let mut t_sparse = Grid4x4Tracker::default();
         let frame0 = vec![mk("2", 565.0, 543.0, 19.0), mk("2", 929.0, 787.0, 19.0)];
         let (g0, _) = t_sparse.extract(&frame0, Some(GridDir::Down)).unwrap();
-        assert_eq!(g0[1 * 4 + 0], 2);
+        assert_eq!(g0[4], 2);
         assert_eq!(g0[3 * 4 + 3], 2);
 
         // 下一帧出现 Col 1 (x=687) 与 Col 2 (x=807)，绝不能被跨 3 格间距误合并！
@@ -648,7 +648,7 @@ mod tests {
                 return b;
             }
             let pos = empties[(next_rand() as usize) % empties.len()];
-            let rank: u64 = if (next_rand() % 10) == 0 { 2 } else { 1 };
+            let rank: u64 = if next_rand().is_multiple_of(10) { 2 } else { 1 };
             b | (rank << (pos * 4))
         };
 

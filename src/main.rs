@@ -11,7 +11,9 @@ use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
 
 use harkdive::agent::executor::{default_window_checker, execute_batch, BatchOutcome, ExecOptions};
-use harkdive::agent::loop_runner::{empty_observation, run_loop, DefaultObserver, LoopConfig};
+use harkdive::agent::loop_runner::{
+    empty_observation, run_loop_with_progress, DefaultObserver, LoopConfig, ProgressCallback,
+};
 use harkdive::config::{
     init_default_config, load_config, redact_secrets, resolve_config_path, ProviderKind,
 };
@@ -1163,13 +1165,13 @@ async fn handle_record_action(
                 fs::write(&concat_path, concat_body)
                     .map_err(|e| format!("写入 concat 清单失败: {e}"))?;
 
-                let vf = format!("fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                let vf = "fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2";
                 let out = std::process::Command::new(ffmpeg)
                     .args(["-y", "-f", "concat", "-safe", "0", "-i"])
                     .arg(&concat_path)
                     .args([
                         "-vf",
-                        &vf,
+                        vf,
                         "-c:v",
                         "libx264",
                         "-preset",
@@ -2229,11 +2231,28 @@ async fn execute_cli(cli: Cli, runtime: &RuntimeContext) -> (String, String, Exi
                 cancel_flag: runtime.cancel_flag.clone(),
                 on_step,
             };
+            let on_progress: Option<ProgressCallback> = runtime.active_task.as_ref().map(|slot| {
+                let slot = Arc::clone(slot);
+                Arc::new(move |step_num: usize, msg: &str| {
+                    let summary: String = msg.trim().chars().take(60).collect();
+                    if summary.is_empty() {
+                        return;
+                    }
+                    if let Ok(mut guard) = slot.try_lock() {
+                        if let Some(ref mut st) = *guard {
+                            st.current_step = step_num;
+                            st.last_thought = Some(summary);
+                        }
+                    }
+                }) as ProgressCallback
+            });
             let observer = DefaultObserver::default();
             let input = PlatformInput {
                 cancel_flag: runtime.cancel_flag.clone(),
             };
-            let res = run_loop(&loop_cfg, &router, &observer, &input).await;
+            let res =
+                run_loop_with_progress(&loop_cfg, &router, &observer, &input, on_progress.as_ref())
+                    .await;
 
             // 本次 run 结束后后台提前预热下一条干净隔离 thread / session
             if used_warm_codex {
