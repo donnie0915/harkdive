@@ -985,6 +985,7 @@ pub async fn run_loop(
     });
     let mut last_parse_failed = false;
     let mut parse_failures_in_row = 0usize;
+    let mut action_errors_in_row = 0usize;
     let mut consecutive_stagnant_steps = 0usize;
     let mut last_action_sig: Option<String> = None;
     let mut repeated_action_streak = 0usize;
@@ -1042,15 +1043,20 @@ pub async fn run_loop(
         let elements_text = ax::format_elements_for_prompt(&obs.elements, 260);
         let used_ax_only =
             try_ax_only && obs.diff_thumb.is_none() && obs.som_jpeg.is_none() && !obs.elements.is_empty();
+        let ax_changed = match (&prev_elements_text, obs.elements.is_empty()) {
+            (Some(prev_ax), false) => prev_ax != &elements_text,
+            _ => false,
+        };
 
-        // 计算与上一轮观察之间的画面 MAD（免图通道下按 AX 树文本变化判定），更新连续停滞计数
+        // 计算与上一轮观察之间的画面变化（融合全局 MAD + 局部显著像素块 + AX 树文本变化），更新连续停滞计数
         let mad_since_prev = match (&prev_thumb, &obs.diff_thumb) {
             (Some(prev), Some(curr)) => {
-                let m = screen::compute_mad_bytes(prev, curr);
-                if m < cfg.frame_diff_threshold {
-                    consecutive_stagnant_steps += 1;
-                } else {
+                let (m, frame_changed) =
+                    screen::has_meaningful_frame_change(prev, curr, cfg.frame_diff_threshold);
+                if frame_changed || ax_changed {
                     consecutive_stagnant_steps = 0;
+                } else {
+                    consecutive_stagnant_steps += 1;
                 }
                 Some(m)
             }
@@ -1067,10 +1073,10 @@ pub async fn run_loop(
             _ => None,
         };
         prev_thumb = obs.diff_thumb.clone();
-        prev_elements_text = if used_ax_only {
-            Some(elements_text.clone())
-        } else {
+        prev_elements_text = if obs.elements.is_empty() {
             None
+        } else {
+            Some(elements_text.clone())
         };
         let visible_windows = if cfg.app_filter.is_none() {
             observer.visible_windows_summary()
@@ -1323,6 +1329,7 @@ pub async fn run_loop(
                 };
             }
             Ok(BatchOutcome::Continue) => {
+                action_errors_in_row = 0;
                 let sig = actions_signature(&batch.actions);
                 if last_action_sig.as_deref() == Some(sig.as_str()) {
                     repeated_action_streak += 1;
@@ -1398,6 +1405,7 @@ pub async fn run_loop(
                 }
             }
             Err(err) => {
+                let is_recoverable_input_err = matches!(err, HarkError::InvalidInput(_));
                 let code = err.exit_code();
                 let clean_err = redact_secrets(&err.to_string(), &cfg.secrets);
                 let action_results: Vec<String> = logs
@@ -1419,6 +1427,32 @@ pub async fn run_loop(
                 });
                 notify_step(cfg.on_step.as_ref(), steps.last().unwrap());
                 save_step_trace(cfg, step, &obs, steps.last().unwrap());
+
+                if is_recoverable_input_err {
+                    action_errors_in_row += 1;
+                    last_parse_failed = true;
+                    if action_errors_in_row < 2 && step < cfg.max_steps.max(1) {
+                        history_lines.push(format!(
+                            "第 {step} 步动作参数错误（请改用标准按键名或最新可见 @eN 重试）: {clean_err}"
+                        ));
+                        if history_lines.len() > 14 {
+                            history_lines.remove(0);
+                        }
+                        continue;
+                    }
+                    return RunResult {
+                        status: RunStatus::Failed,
+                        exit_code: ExitCode::Error.as_i32(),
+                        answer: None,
+                        error: Some(clean_err),
+                        steps_taken: steps.len(),
+                        total_elapsed_ms: run_start.elapsed().as_millis() as u64,
+                        total_usage,
+                        dry_run: cfg.dry_run,
+                        steps,
+                    };
+                }
+
                 return RunResult {
                     status: RunStatus::Aborted,
                     exit_code: code.as_i32(),
@@ -2091,6 +2125,112 @@ mod tests {
         assert_eq!(
             infer_preactivate_url_from_task("把链接发给张三 https://example.com"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_local_tile_change_and_invalid_input_self_heal() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use crate::provider::{BoxFuture, ModelProvider};
+
+        struct Game2048Obs {
+            step_idx: AtomicUsize,
+        }
+        impl Observer for Game2048Obs {
+            fn preflight(&self, _idle: f64) -> Result<(), HarkError> {
+                Ok(())
+            }
+            fn observe(
+                &self,
+                _a: Option<&str>,
+                _f: bool,
+                _d: usize,
+                _i: bool,
+            ) -> Result<Observation, HarkError> {
+                let idx = self.step_idx.fetch_add(1, Ordering::SeqCst);
+                let mut thumb = vec![240u8; 25_600];
+                let offset = (idx * 200) % 20_000;
+                for p in &mut thumb[offset..offset + 120] {
+                    *p = 150;
+                }
+                let mut o = empty_observation();
+                o.diff_thumb = Some(thumb);
+                Ok(o)
+            }
+            fn assert_window(&self, _a: Option<&str>, _c: &str) -> Result<(), HarkError> {
+                Ok(())
+            }
+        }
+
+        struct StrictKeyInput;
+        impl InputController for StrictKeyInput {
+            fn open_app(&self, _name: &str) -> Result<(), HarkError> { Ok(()) }
+            fn move_mouse(&self, _to: (f64, f64), _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn click(&self, _at: (f64, f64), _b: crate::types::MouseButton, _c: u32, _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn drag(&self, _f: (f64, f64), _t: (f64, f64), _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn type_text(&self, _t: &str, _s: bool, _h: bool) -> Result<(), HarkError> { Ok(()) }
+            fn press_key(&self, keys: &[String], _h: bool) -> Result<(), HarkError> {
+                if keys.iter().any(|k| k == "BOGUS_KEY") {
+                    return Err(HarkError::InvalidInput("不支持的按键名: BOGUS_KEY".to_string()));
+                }
+                Ok(())
+            }
+            fn scroll(&self, _at: (f64, f64), _dx: i32, _dy: i32, _h: bool) -> Result<(), HarkError> { Ok(()) }
+        }
+
+        struct Game2048Provider {
+            calls: AtomicUsize,
+            seen_prompts: Mutex<Vec<String>>,
+        }
+        impl ModelProvider for Game2048Provider {
+            fn name(&self) -> &str { "mock" }
+            fn model(&self) -> &str { "mock-2048" }
+            fn complete<'a>(&'a self, req: &'a ModelRequest) -> BoxFuture<'a, Result<String, HarkError>> {
+                self.seen_prompts.lock().unwrap().push(req.user_prompt.clone());
+                let c = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let json = match c {
+                        0 => r#"{"thought":"step1 bad key","actions":[{"type":"press_key","keys":["BOGUS_KEY"]}]}"#,
+                        1..=4 => r#"{"thought":"down+right","actions":[{"type":"press_key","keys":["down"]},{"type":"press_key","keys":["right"]}]}"#,
+                        _ => r#"{"thought":"finish","actions":[{"type":"done","answer":"2048得分64"}]}"#,
+                    };
+                    Ok(json.to_string())
+                })
+            }
+        }
+
+        let prov = Arc::new(Game2048Provider {
+            calls: AtomicUsize::new(0),
+            seen_prompts: Mutex::new(Vec::new()),
+        });
+        let router = ProviderRouter::new(prov.clone(), None);
+        let cfg = LoopConfig {
+            task: "玩一下2048游戏".to_string(),
+            app_filter: None,
+            assert_window: None,
+            fullscreen: true,
+            max_steps: 10,
+            max_depth: 5,
+            human_mode: false,
+            idle_threshold_secs: 0.0,
+            dry_run: false,
+            frame_diff_threshold: 1.5,
+            frame_settle_max_ms: 0,
+            frame_settle_interval_ms: 50,
+            save_trace: None,
+            secrets: Vec::new(),
+            cancel_flag: None,
+            on_step: None,
+        };
+        let res = run_loop(&cfg, &router, &Game2048Obs { step_idx: AtomicUsize::new(0) }, &StrictKeyInput).await;
+        assert_eq!(res.status, RunStatus::Done);
+        assert_eq!(res.answer.as_deref(), Some("2048得分64"));
+        assert_eq!(res.steps_taken, 6);
+        let prompts = prov.seen_prompts.lock().unwrap();
+        assert!(
+            prompts[1].contains("BOGUS_KEY"),
+            "第 2 步提示词应收到第 1 步的参数错误反馈以完成自愈"
         );
     }
 }

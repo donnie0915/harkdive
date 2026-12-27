@@ -161,6 +161,35 @@ pub fn compute_mad_bytes(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / len as f64
 }
 
+/// 计算两帧缩略图的全局 MAD，并结合局部显著变化像素数判断画面是否发生了有效推进。
+/// 在大窗口（95% 静态背景）中执行局部交互（如 2048 移动单个方块、输入框打字、单元格更新）时，
+/// 全图平均 MAD 常被稀释至 0.3~1.3（低于 `global_threshold = 1.5`）；
+/// 通过统计灰度差 `>= 20` 的显著像素数（`>= max(16, total / 1000)`，160x160 下即 >= 25px），
+/// 既能过滤 1~3px 的闪烁光标噪声，又能 100% 识别局部有效变化而不误触发熔断。
+pub fn has_meaningful_frame_change(
+    prev: &[u8],
+    curr: &[u8],
+    global_threshold: f64,
+) -> (f64, bool) {
+    let len = prev.len().min(curr.len());
+    if len == 0 {
+        return (0.0, false);
+    }
+    let mut sum: u64 = 0;
+    let mut significant_pixels: usize = 0;
+    for (&x, &y) in prev.iter().zip(curr.iter()) {
+        let diff = (x as i32 - y as i32).unsigned_abs();
+        sum += diff as u64;
+        if diff >= 20 {
+            significant_pixels += 1;
+        }
+    }
+    let mad = sum as f64 / len as f64;
+    let min_local_pixels = (len / 1000).max(16);
+    let changed = mad >= global_threshold || significant_pixels >= min_local_pixels;
+    (mad, changed)
+}
+
 /// 计算两张图像之间的 MAD 帧差。
 pub fn compute_mad(a: &DynamicImage, b: &DynamicImage) -> f64 {
     let ta = make_diff_thumb(a);
@@ -486,6 +515,24 @@ mod tests {
         assert_eq!(compute_mad(&black, &black), 0.0);
         let diff = compute_mad(&black, &white);
         assert!((diff - 255.0).abs() < 0.5);
+
+        // 局部小区域变化（25600 像素中仅 150 个像素变化 90，全局 MAD ≈ 0.53 < 1.5）应被识别为有效变化
+        let base = vec![240u8; 25_600];
+        let mut tile_moved = base.clone();
+        for p in tile_moved.iter_mut().take(150) {
+            *p = 150;
+        }
+        let (mad, changed) = has_meaningful_frame_change(&base, &tile_moved, 1.5);
+        assert!(mad < 1.5);
+        assert!(changed, "2048 局部方块移动不应因全局背景稀释被误判为静止");
+
+        // 仅 3 个像素闪烁（如输入光标）仍应判定为静止
+        let mut cursor_blink = base.clone();
+        for p in cursor_blink.iter_mut().take(3) {
+            *p = 10;
+        }
+        let (_, blink_changed) = has_meaningful_frame_change(&base, &cursor_blink, 1.5);
+        assert!(!blink_changed, "极小光标闪烁不应误判为界面推进");
     }
 
     #[test]

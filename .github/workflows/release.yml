@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.4.1)"
+        description: "Release version tag (e.g. v0.4.2)"
         required: false
         default: ""
 
@@ -46,7 +46,7 @@ jobs:
       - name: Package Windows x64 zip
         shell: pwsh
         run: |
-          $version = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } elseif ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.4.1" }
+          $version = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } elseif ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.4.2" }
           $stage = "dist\HarkDive-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\harkdive.exe" "$stage\harkdive.exe"
@@ -104,7 +104,7 @@ jobs:
             if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
               VERSION="${GITHUB_REF_NAME}"
             else
-              VERSION="v0.4.1"
+              VERSION="v0.4.2"
             fi
           fi
           STAGE="dist/HarkDive-${VERSION}-macos-arm64"
@@ -138,14 +138,20 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Attach demo video and generate SHA256SUMS.txt
         run: |
+          if [[ -f docs/demo.mp4 ]]; then
+            cp docs/demo.mp4 release-assets/harkdive-demo.mp4
+          fi
           cd release-assets
           sha256sum *.zip *.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt

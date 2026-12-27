@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Gdi::{
 use crate::macos::screen as shared;
 pub use crate::macos::screen::{
     compute_mad, compute_mad_bytes, count_meaningful_ax_elements, draw_coordinate_grid,
-    draw_som_overlay, draw_som_overlay_ex, encode_jpeg, make_diff_thumb, resize_to_max_edge,
-    select_image_profile, FrameStability, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_EDGE,
+    draw_som_overlay, draw_som_overlay_ex, encode_jpeg, has_meaningful_frame_change,
+    make_diff_thumb, resize_to_max_edge, select_image_profile, FrameStability,
+    DEFAULT_JPEG_QUALITY, DEFAULT_MAX_EDGE,
 };
 use crate::types::{HarkError, Rect};
 use crate::windows::state;

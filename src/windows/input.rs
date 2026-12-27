@@ -48,26 +48,29 @@ pub fn normalize_virtual_coord(pt: (f64, f64), vscreen: &Rect) -> (i32, i32) {
 /// 跨平台键名 -> Windows 虚拟键码映射。
 /// 贴心兼容：`"cmd"` / `"command"` 自动映射为 `VK_CONTROL`；显式 `"win"` / `"super"` / `"meta"` 映射为 `VK_LWIN`。
 pub fn key_name_to_vk(name: &str) -> Option<u16> {
+    if name == " " {
+        return Some(VK_SPACE.0);
+    }
     let low = name.trim().to_ascii_lowercase();
     let vk = match low.as_str() {
         "cmd" | "command" | "ctrl" | "control" => VK_CONTROL.0,
-        "win" | "super" | "meta" => VK_LWIN.0,
+        "win" | "windows" | "super" | "meta" => VK_LWIN.0,
         "alt" | "option" | "opt" => VK_LMENU.0,
         "shift" => VK_SHIFT.0,
-        "enter" | "return" => VK_RETURN.0,
+        "enter" | "return" | "numpadenter" => VK_RETURN.0,
         "tab" => VK_TAB.0,
-        "space" => VK_SPACE.0,
+        "space" | "spacebar" => VK_SPACE.0,
         "esc" | "escape" => VK_ESCAPE.0,
-        "backspace" | "delete_back" => VK_BACK.0,
-        "delete" | "del" => VK_DELETE.0,
+        "backspace" | "bksp" | "delete_back" => VK_BACK.0,
+        "delete" | "del" | "forwarddelete" | "forward_delete" => VK_DELETE.0,
         "home" => VK_HOME.0,
         "end" => VK_END.0,
-        "pageup" | "pgup" => VK_PRIOR.0,
-        "pagedown" | "pgdn" => VK_NEXT.0,
-        "up" => VK_UP.0,
-        "down" => VK_DOWN.0,
-        "left" => VK_LEFT.0,
-        "right" => VK_RIGHT.0,
+        "pageup" | "page_up" | "page-up" | "pgup" | "prior" => VK_PRIOR.0,
+        "pagedown" | "page_down" | "page-down" | "pgdn" | "next" => VK_NEXT.0,
+        "up" | "arrowup" | "arrow_up" | "arrow-up" => VK_UP.0,
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" => VK_DOWN.0,
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" => VK_LEFT.0,
+        "right" | "arrowright" | "arrow_right" | "arrow-right" => VK_RIGHT.0,
         "f1" => VK_F1.0,
         "f2" => VK_F2.0,
         "f3" => VK_F3.0,
@@ -80,13 +83,19 @@ pub fn key_name_to_vk(name: &str) -> Option<u16> {
         "f10" => VK_F10.0,
         "f11" => VK_F11.0,
         "f12" => VK_F12.0,
-        "+" | "plus" => 0xBB,
-        "-" | "minus" => 0xBD,
-        "=" => 0xBB,
-        "," => 0xBC,
-        "." => 0xBE,
-        "/" => 0xBF,
-        ";" => 0xBA,
+        "+" | "plus" | "add" => 0xBB,
+        "-" | "minus" | "subtract" | "hyphen" => 0xBD,
+        "=" | "equal" | "equals" => 0xBB,
+        "*" | "multiply" | "asterisk" | "star" => 0x6A,
+        "," | "comma" => 0xBC,
+        "." | "period" | "dot" | "decimal" => 0xBE,
+        "/" | "slash" | "divide" => 0xBF,
+        ";" | "semicolon" => 0xBA,
+        "'" | "quote" | "apostrophe" => 0xDE,
+        "\\" | "backslash" => 0xDC,
+        "[" | "bracketleft" | "leftbracket" => 0xDB,
+        "]" | "bracketright" | "rightbracket" => 0xDD,
+        "`" | "backquote" | "grave" => 0xC0,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {
@@ -496,6 +505,25 @@ impl InputController for WindowsInput {
             }
         }
 
+        if main_keys.is_empty() {
+            return Err(HarkError::InvalidInput(format!(
+                "press_key 缺少主键: {keys:?}"
+            )));
+        }
+
+        if mods.is_empty() && main_keys.len() > 1 {
+            for (idx, &k) in main_keys.iter().enumerate() {
+                if idx > 0 {
+                    self.check_user_interrupt(None)?;
+                }
+                Self::send_inputs(&[Self::make_vk_input(k, false), Self::make_vk_input(k, true)])?;
+                if idx + 1 < main_keys.len() {
+                    thread::sleep(Duration::from_millis(if human_mode { 40 } else { 15 }));
+                }
+            }
+            return Ok(());
+        }
+
         let mut seq = Vec::new();
         for &m in &mods {
             seq.push(Self::make_vk_input(m, false));
@@ -596,6 +624,11 @@ mod tests {
         assert_eq!(key_name_to_vk("c"), Some(b'C' as u16));
         assert_eq!(key_name_to_vk("v"), Some(b'V' as u16));
         assert_eq!(key_name_to_vk("enter"), Some(VK_RETURN.0));
+        assert_eq!(key_name_to_vk("ARROWDOWN"), Some(VK_DOWN.0));
+        assert_eq!(key_name_to_vk("ArrowUp"), Some(VK_UP.0));
+        assert_eq!(key_name_to_vk("arrow_left"), Some(VK_LEFT.0));
+        assert_eq!(key_name_to_vk("Arrow-Right"), Some(VK_RIGHT.0));
+        assert_eq!(key_name_to_vk("PageDown"), Some(VK_NEXT.0));
         assert_eq!(key_name_to_vk("unknown_key"), None);
     }
 

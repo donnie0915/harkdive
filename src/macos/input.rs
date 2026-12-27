@@ -687,12 +687,14 @@ impl InputController for MacOsInput {
         }
         self.check_user_interrupt(None)?;
         let mut flags: CGEventFlags = 0;
-        let mut main_key: Option<CGKeyCode> = None;
+        let mut main_keys: Vec<CGKeyCode> = Vec::new();
 
         for k in &expanded {
-            let lower = k.to_ascii_lowercase();
+            let lower = k.trim().to_ascii_lowercase();
             match lower.as_str() {
-                "cmd" | "command" | "meta" | "super" => flags |= kCGEventFlagMaskCommand,
+                "cmd" | "command" | "meta" | "super" | "win" | "windows" => {
+                    flags |= kCGEventFlagMaskCommand
+                }
                 "ctrl" | "control" => flags |= kCGEventFlagMaskControl,
                 "alt" | "opt" | "option" => flags |= kCGEventFlagMaskAlternate,
                 "shift" => flags |= kCGEventFlagMaskShift,
@@ -700,25 +702,38 @@ impl InputController for MacOsInput {
                     let code = key_name_to_code(other).ok_or_else(|| {
                         HarkError::InvalidInput(format!("不支持的按键名: {k}"))
                     })?;
-                    main_key = Some(code);
+                    main_keys.push(code);
                 }
             }
         }
 
-        let Some(code) = main_key else {
+        if main_keys.is_empty() {
             return Err(HarkError::InvalidInput(format!(
                 "press_key 缺少主键: {keys:?}"
             )));
-        };
+        }
 
-        self.post_key(code, true, flags)?;
         let mut rng = rand::thread_rng();
-        thread::sleep(Duration::from_millis(if human_mode {
-            rng.gen_range(28..=70)
-        } else {
-            15
-        }));
-        self.post_key(code, false, flags)?;
+        let total = main_keys.len();
+        for (idx, code) in main_keys.into_iter().enumerate() {
+            if idx > 0 {
+                self.check_user_interrupt(None)?;
+            }
+            self.post_key(code, true, flags)?;
+            thread::sleep(Duration::from_millis(if human_mode {
+                rng.gen_range(28..=70)
+            } else {
+                15
+            }));
+            self.post_key(code, false, flags)?;
+            if idx + 1 < total {
+                thread::sleep(Duration::from_millis(if human_mode {
+                    rng.gen_range(35..=75)
+                } else {
+                    18
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -780,10 +795,14 @@ impl InputController for MacOsInput {
     }
 }
 
-/// 常见按键名 → macOS 虚拟键码映射。
+/// 常见按键名（含 Web `KeyboardEvent.key` / Playwright 标准别名）→ macOS 虚拟键码映射。
 #[cfg(target_os = "macos")]
 pub fn key_name_to_code(name: &str) -> Option<CGKeyCode> {
-    let code = match name.to_ascii_lowercase().as_str() {
+    let trimmed = name.trim();
+    if trimmed == " " {
+        return Some(49);
+    }
+    let code = match trimmed.to_ascii_lowercase().as_str() {
         "a" => 0,
         "s" => 1,
         "d" => 2,
@@ -807,34 +826,34 @@ pub fn key_name_to_code(name: &str) -> Option<CGKeyCode> {
         "4" => 21,
         "6" => 22,
         "5" => 23,
-        "=" | "equal" => 24,
+        "=" | "equal" | "equals" => 24,
         "9" => 25,
         "7" => 26,
-        "-" | "minus" => 27,
+        "-" | "minus" | "subtract" | "hyphen" => 27,
         "8" => 28,
         "0" => 29,
-        "]" => 30,
+        "]" | "bracketright" | "rightbracket" => 30,
         "o" => 31,
         "u" => 32,
-        "[" => 33,
+        "[" | "bracketleft" | "leftbracket" => 33,
         "i" => 34,
         "p" => 35,
-        "return" | "enter" => 36,
+        "return" | "enter" | "numpadenter" => 36,
         "l" => 37,
         "j" => 38,
-        "'" => 39,
+        "'" | "quote" | "apostrophe" => 39,
         "k" => 40,
-        ";" => 41,
-        "\\" => 42,
-        "," => 43,
-        "/" => 44,
+        ";" | "semicolon" => 41,
+        "\\" | "backslash" => 42,
+        "," | "comma" => 43,
+        "/" | "slash" | "divide" => 44,
         "n" => 45,
         "m" => 46,
-        "." => 47,
+        "." | "period" | "dot" | "decimal" => 47,
         "tab" => 48,
-        "space" => 49,
-        "`" => 50,
-        "backspace" | "delete" => 51,
+        "space" | "spacebar" => 49,
+        "`" | "backquote" | "grave" => 50,
+        "backspace" | "bksp" | "delete" | "delete_back" => 51,
         "esc" | "escape" => 53,
         "f1" => 122,
         "f2" => 120,
@@ -849,16 +868,16 @@ pub fn key_name_to_code(name: &str) -> Option<CGKeyCode> {
         "f11" => 103,
         "f12" => 111,
         "home" => 115,
-        "pageup" => 116,
-        "forwarddelete" => 117,
+        "pageup" | "page_up" | "page-up" | "pgup" | "prior" => 116,
+        "forwarddelete" | "forward_delete" | "del" => 117,
         "end" => 119,
-        "pagedown" => 121,
-        "left" => 123,
-        "right" => 124,
-        "down" => 125,
-        "up" => 126,
-        "+" | "plus" => 69,
-        "*" | "multiply" => 67,
+        "pagedown" | "page_down" | "page-down" | "pgdn" | "next" => 121,
+        "left" | "arrowleft" | "arrow_left" | "arrow-left" => 123,
+        "right" | "arrowright" | "arrow_right" | "arrow-right" => 124,
+        "down" | "arrowdown" | "arrow_down" | "arrow-down" => 125,
+        "up" | "arrowup" | "arrow_up" | "arrow-up" => 126,
+        "+" | "plus" | "add" => 69,
+        "*" | "multiply" | "asterisk" | "star" => 67,
         _ => return None,
     };
     Some(code)
@@ -878,6 +897,14 @@ mod tests {
         assert_eq!(key_name_to_code("plus"), Some(69));
         assert_eq!(key_name_to_code("*"), Some(67));
         assert_eq!(key_name_to_code("multiply"), Some(67));
+        assert_eq!(key_name_to_code("ARROWDOWN"), Some(125));
+        assert_eq!(key_name_to_code("ArrowUp"), Some(126));
+        assert_eq!(key_name_to_code("arrow_left"), Some(123));
+        assert_eq!(key_name_to_code("Arrow-Right"), Some(124));
+        assert_eq!(key_name_to_code("Page_Down"), Some(121));
+        assert_eq!(key_name_to_code("pgup"), Some(116));
+        assert_eq!(key_name_to_code("Spacebar"), Some(49));
+        assert_eq!(key_name_to_code("del"), Some(117));
         assert_eq!(key_name_to_code("unknown_key"), None);
     }
 
