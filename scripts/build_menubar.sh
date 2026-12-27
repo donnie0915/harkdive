@@ -42,9 +42,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleVersion</key>
-  <string>0.5.1</string>
+  <string>0.5.2</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.1</string>
+  <string>0.5.2</string>
   <key>CFBundleExecutable</key>
   <string>HarkDiveBar</string>
   <key>CFBundlePackageType</key>
